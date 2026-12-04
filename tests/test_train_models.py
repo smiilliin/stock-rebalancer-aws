@@ -1,10 +1,13 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from train_models import (
     build_yahoo_ticker_map,
     parse_training_tickers,
     train_models,
 )
+from kalman import LogVarianceKalman
 
 
 class TestYahooTickerMapping(unittest.TestCase):
@@ -78,6 +81,30 @@ class TestYahooTickerMapping(unittest.TestCase):
             observed["metadata"]["training_tickers"],
             ["000660", "005930"],
         )
+
+
+class TestKalmanMLEFallback(unittest.TestCase):
+    def test_retries_failed_lbfgsb_with_bounded_powell(self):
+        failed = SimpleNamespace(
+            success=False,
+            x=[0.8, -2.0, -1.0],
+            message="ABNORMAL",
+        )
+        converged = SimpleNamespace(
+            success=True,
+            x=[0.5, -2.0, -1.0],
+        )
+
+        with patch("kalman.minimize", side_effect=[failed, converged]) as minimize:
+            model = LogVarianceKalman.fit_mle([0.1] * 30)
+
+        self.assertEqual(minimize.call_count, 2)
+        self.assertEqual(minimize.call_args.kwargs["method"], "Powell")
+        self.assertEqual(
+            minimize.call_args.kwargs["bounds"],
+            [(-0.995, 0.995), (-18.0, 5.0), (-18.0, 5.0)],
+        )
+        self.assertEqual(model.params.phi, 0.5)
 
 
 if __name__ == "__main__":
