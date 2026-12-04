@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       training_tickers:
-        description: Comma-separated KIS ticker codes (defaults to repository variable)
+        description: Comma-separated KIS ticker codes (ex, 449190,452360,319640,261240,153130)
         required: false
         type: string
 
