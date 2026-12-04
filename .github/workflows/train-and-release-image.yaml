@@ -61,42 +61,6 @@ jobs:
       - name: Train models from configured tickers
         run: uv run --locked --group training python train_models.py
 
-      - name: Inspect GitHub OIDC claims
-        run: |
-          python - <<'PY'
-          import base64
-          import json
-          import os
-          import urllib.parse
-          import urllib.request
-
-          request_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
-          separator = "&" if "?" in request_url else "?"
-          request_url += separator + urllib.parse.urlencode(
-              {"audience": "sts.amazonaws.com"}
-          )
-          request = urllib.request.Request(
-              request_url,
-              headers={
-                  "Authorization": (
-                      "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
-                  )
-              },
-          )
-          with urllib.request.urlopen(request) as response:
-              token = json.load(response)["value"]
-
-          payload = token.split(".")[1]
-          payload += "=" * (-len(payload) % 4)
-          claims = json.loads(base64.urlsafe_b64decode(payload))
-          print(
-              json.dumps(
-                  {key: claims.get(key) for key in ("iss", "aud", "sub")},
-                  indent=2,
-              )
-          )
-          PY
-
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:

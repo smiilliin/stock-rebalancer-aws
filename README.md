@@ -60,6 +60,6 @@ GitHub 저장소 설정에서 다음을 지정합니다.
 - **Secret**: `AWS_ROLE_ARN` (GitHub Actions OIDC가 맡을 IAM 역할)
 - **Variables**: 필수 `TRAINING_TICKERS` (쉼표 구분 KIS 종목 코드, 예: `005930,000660`), `AWS_REGION`, `ECR_REPOSITORY`; 선택 `YAHOO_TICKER_SUFFIX` (기본 `.KS`, KOSDAQ 종목만 있으면 `.KQ`)
 
-수동 `workflow_dispatch` 실행에서는 `training_tickers` 입력으로 저장소 변수의 사전 학습 목록을 덮어쓸 수 있습니다. 정기 실행은 저장소 변수 `TRAINING_TICKERS`를 사용합니다. AWS 장기 access key/token을 workflow 입력으로 전달하지 않습니다. OIDC가 단기 AWS 자격증명을 발급하므로 IAM 역할의 신뢰 정책과 ECR push 권한을 설정하고, ECR 저장소는 미리 생성해야 합니다. 사전 학습 티커를 Yahoo Finance에서 조회할 수 없거나 학습 가능한 이력이 부족하면 workflow가 실패합니다.
+수동 `workflow_dispatch` 실행에서는 `training_tickers` 입력으로 저장소 변수의 사전 학습 목록을 덮어쓸 수 있습니다. 정기 실행은 저장소 변수 `TRAINING_TICKERS`를 사용합니다. AWS 장기 access key/token을 workflow 입력으로 전달하지 않습니다. OIDC가 단기 AWS 자격증명을 발급하므로 IAM 역할의 신뢰 정책과 ECR push 권한을 설정하고, ECR 저장소는 미리 생성해야 합니다. 이 저장소에서 GitHub가 발급한 현재 OIDC `sub`는 `repo:smiilliin@121614843/stock-rebalancer-aws@1483415431:ref:refs/heads/master`입니다. IAM 역할의 `token.actions.githubusercontent.com:sub` 조건은 workflow 실행 로그에 나온 값과 정확히 일치해야 합니다. 사전 학습 티커를 Yahoo Finance에서 조회할 수 없거나 학습 가능한 이력이 부족하면 workflow가 실패합니다.
 
 ECR에 새 이미지가 올라와도 이미 생성된 Lambda 함수가 자동으로 새 이미지 digest로 바뀌지는 않습니다. 현재 workflow는 이미지 release까지만 수행하며, Lambda 코드 업데이트는 별도 배포 단계입니다.
