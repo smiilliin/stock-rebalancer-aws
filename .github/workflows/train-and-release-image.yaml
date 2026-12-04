@@ -94,6 +94,7 @@ jobs:
           file: Dockerfile
           platforms: linux/amd64
           push: true
+          provenance: false
           build-args: |
             GARCH_MODEL_FILE=trained_models.json
           tags: |

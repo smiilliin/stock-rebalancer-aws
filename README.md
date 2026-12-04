@@ -53,7 +53,7 @@ docker build --platform linux/amd64 `
 
 ## 월간 모델 학습 및 ECR 이미지 배포
 
-`.github/workflows/train-and-release-image.yaml`은 매월 2일 06:00 KST에 실행됩니다. 사전 학습할 티커 목록이 있으면 Yahoo Finance 최근 700일 데이터를 학습하고, 모델을 Docker 이미지에 포함해 ECR에 `latest`와 날짜별 태그로 푸시합니다. 목록이 비어 있으면 사전 학습만 건너뛰고, 빈 모델 목록을 이미지에 넣어 release합니다. 이 목록은 실행 시점의 계좌 티커를 제한하지 않습니다. Lambda는 실제 계좌 보유 종목으로 리밸런싱하며, 이미지에 모델이 없는 티커는 실행 중 학습합니다. Lambda 주문은 실행하지 않고 새 이미지 release까지만 합니다. 목록이 설정되어 있을 때 사전 학습에 실패하면 이미지도 푸시되지 않습니다.
+`.github/workflows/train-and-release-image.yaml`은 매월 2일 06:00 KST에 실행됩니다. 사전 학습할 티커 목록이 있으면 Yahoo Finance 최근 700일 데이터를 학습하고, 모델을 Docker 이미지에 포함해 ECR에 `latest`와 날짜별 태그로 푸시합니다. 목록이 비어 있으면 사전 학습만 건너뛰고, 빈 모델 목록을 이미지에 넣어 release합니다. Lambda 호환을 위해 `linux/amd64` 단일 플랫폼으로 빌드하고 Buildx provenance를 비활성화합니다. 이 목록은 실행 시점의 계좌 티커를 제한하지 않습니다. Lambda는 실제 계좌 보유 종목으로 리밸런싱하며, 이미지에 모델이 없는 티커는 실행 중 학습합니다. Lambda 주문은 실행하지 않고 새 이미지 release까지만 합니다. 목록이 설정되어 있을 때 사전 학습에 실패하면 이미지도 푸시되지 않습니다.
 
 GitHub 저장소 설정에서 다음을 지정합니다.
 
