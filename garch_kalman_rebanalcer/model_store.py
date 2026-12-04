@@ -70,8 +70,16 @@ def load_trained_models(path):
         raise ValueError("Unsupported trained-model artifact format version.")
 
     records = document.get("models")
-    if not isinstance(records, dict) or not records:
+    if not isinstance(records, dict):
         raise ValueError("The model artifact contains no ticker models.")
+    if not records:
+        metadata = document.get("metadata")
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("pretraining_skipped") is not True
+        ):
+            raise ValueError("The model artifact contains no ticker models.")
+        return {}
 
     models = {}
     for ticker, record in records.items():

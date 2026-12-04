@@ -53,12 +53,12 @@ docker build --platform linux/amd64 `
 
 ## 월간 모델 학습 및 ECR 이미지 배포
 
-`.github/workflows/train-and-release-image.yaml`은 매월 2일 06:00 KST에 실행됩니다. 사전 학습할 티커 목록의 Yahoo Finance 최근 700일 데이터를 학습하고, 모델을 KIS 종목코드 키로 저장해 Docker 이미지에 포함한 뒤 ECR에 `latest`와 날짜별 태그로 푸시합니다. 이 목록은 실행 시점의 계좌 티커를 제한하지 않습니다. Lambda는 실제 계좌 보유 종목으로 리밸런싱하며, 이미지에 모델이 없는 티커는 실행 중 학습합니다. Lambda 주문은 실행하지 않고 새 이미지 release까지만 합니다. 사전 학습에 실패하면 이미지도 푸시되지 않습니다.
+`.github/workflows/train-and-release-image.yaml`은 매월 2일 06:00 KST에 실행됩니다. 사전 학습할 티커 목록이 있으면 Yahoo Finance 최근 700일 데이터를 학습하고, 모델을 Docker 이미지에 포함해 ECR에 `latest`와 날짜별 태그로 푸시합니다. 목록이 비어 있으면 사전 학습만 건너뛰고, 빈 모델 목록을 이미지에 넣어 release합니다. 이 목록은 실행 시점의 계좌 티커를 제한하지 않습니다. Lambda는 실제 계좌 보유 종목으로 리밸런싱하며, 이미지에 모델이 없는 티커는 실행 중 학습합니다. Lambda 주문은 실행하지 않고 새 이미지 release까지만 합니다. 목록이 설정되어 있을 때 사전 학습에 실패하면 이미지도 푸시되지 않습니다.
 
 GitHub 저장소 설정에서 다음을 지정합니다.
 
 - **Secret**: `AWS_ROLE_ARN` (GitHub Actions OIDC가 맡을 IAM 역할)
-- **Variables**: 필수 `TRAINING_TICKERS` (쉼표 구분 KIS 종목 코드, 예: `005930,000660`), `AWS_REGION`, `ECR_REPOSITORY`; 선택 `YAHOO_TICKER_SUFFIX` (기본 `.KS`, KOSDAQ 종목만 있으면 `.KQ`)
+- **Variables**: 필수 `AWS_REGION`, `ECR_REPOSITORY`; 선택 `TRAINING_TICKERS` (쉼표 구분 KIS 종목 코드, 예: `005930,000660`; 비워두면 사전 학습 생략), `YAHOO_TICKER_SUFFIX` (기본 `.KS`, KOSDAQ 종목만 있으면 `.KQ`)
 
 수동 `workflow_dispatch` 실행에서는 `training_tickers` 입력으로 저장소 변수의 사전 학습 목록을 덮어쓸 수 있습니다. 정기 실행은 저장소 변수 `TRAINING_TICKERS`를 사용합니다. AWS 장기 access key/token을 workflow 입력으로 전달하지 않습니다. OIDC가 단기 AWS 자격증명을 발급하므로 IAM 역할의 신뢰 정책과 ECR push 권한을 설정하고, ECR 저장소는 미리 생성해야 합니다. 이 저장소에서 GitHub가 발급한 현재 OIDC `sub`는 `repo:smiilliin@121614843/stock-rebalancer-aws@1483415431:ref:refs/heads/master`입니다. IAM 역할의 `token.actions.githubusercontent.com:sub` 조건은 workflow 실행 로그에 나온 값과 정확히 일치해야 합니다. 사전 학습 티커를 Yahoo Finance에서 조회할 수 없거나 학습 가능한 이력이 부족하면 workflow가 실패합니다.
 
