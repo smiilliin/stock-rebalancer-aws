@@ -67,13 +67,23 @@ class LogVarianceKalman:
 
         x0 = np.array([0.90, np.log(max(np.var(y) * 0.05, 1e-5)),
                        np.log(max(np.var(y) * 0.50, 1e-5))])
+        bounds = [(-0.995, 0.995), (-18.0, 5.0), (-18.0, 5.0)]
         result = minimize(
             objective,
             x0,
             method="L-BFGS-B",
-            bounds=[(-0.995, 0.995), (-18.0, 5.0), (-18.0, 5.0)],
+            bounds=bounds,
             options={"maxiter": 3000, "ftol": 1e-12},
         )
+        if not result.success:
+            retry_x = result.x if np.all(np.isfinite(result.x)) else x0
+            result = minimize(
+                objective,
+                retry_x,
+                method="Powell",
+                bounds=bounds,
+                options={"maxiter": 3000, "ftol": 1e-10},
+            )
         if not result.success:
             raise RuntimeError(f"Kalman MLE optimization failed: {result.message}")
 
