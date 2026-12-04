@@ -9,8 +9,8 @@ on:
         type: string
 
   # 06:00 KST on the second day of each month; before the market opens.
-  schedule:
-    - cron: "0 21 1 * *"
+#  schedule:
+#    - cron: "0 21 1 * *"
 
 permissions:
   contents: read
