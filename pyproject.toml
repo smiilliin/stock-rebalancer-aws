@@ -1,0 +1,16 @@
+[project]
+name = "stock-rebalancer-aws"
+version = "0.1.0"
+description = "Stock portfolio rebalancer for Korea Investment Open API"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "dotenv>=0.9.9",
+]
+
+[dependency-groups]
+training = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "yfinance>=1.8.0",
+]

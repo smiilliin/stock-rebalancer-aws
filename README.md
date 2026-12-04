@@ -1,0 +1,65 @@
+# STOCK-REBALANCER-AWS KIS Rebalancer
+
+한국투자증권 Open API로 국내 상장 ETF를 QSXI-ISA 목표 비중에 맞춰 리밸런싱합니다. GARCH/KALMAN 모델을 사용합니다.
+
+## 설정
+
+`.env`에 한국투자증권 Open API 앱 키와 계좌 정보를 설정합니다. 계좌번호는 `8자리-2자리` 또는 10자리로 입력합니다.
+
+```dotenv
+KIS_APP_KEY=발급받은_APP_KEY
+KIS_APP_SECRET=발급받은_APP_SECRET
+KIS_ACCOUNT=12345678-01
+KIS_ENV=demo
+KIS_DRY_RUN=true
+KIS_ENABLE_ORDERS=false
+```
+
+`KIS_ENV=demo`는 모의투자, `real`은 실전 환경입니다. 처음에는 모의 환경과 드라이런으로 잔고·시세·주문계획을 확인하세요. 모의 주문을 제출하려면 `KIS_DRY_RUN=false`와 `KIS_ENABLE_ORDERS=true`가 모두 필요합니다. 실전 주문은 `KIS_ENV=real`까지 명시해야 하며, 같은 두 주문 설정도 켜야 합니다.
+
+```bash
+uv run python main.py
+```
+
+
+## AWS Lambda (GARCH/Kalman 드라이런)
+
+`lambda_function.py`는 현재 계좌의 보유 종목과 평가액 비중을 전략의 시작 비중으로 삼고, 해당 티커들의 저장된 GARCH/Kalman 모델로 새 목표 비중을 계산합니다. 이번 버전은 주문을 제출하지 않고 주문계획만 반환합니다. 모델 상태도 Lambda 실행 간 저장하지 않습니다.
+
+Lambda 이미지 빌드에는 두 프로젝트가 같은 워크스페이스에 있어야 합니다. 이미지에 포함된 `trained_models.json`은 사전 학습 모델이며, 현재 계좌의 티커와 맞는 모델이 없더라도 handler는 중단하지 않고 해당 티커를 실행 중 학습합니다. 소스의 `garch_kalman_rebanalcer/trained_models.json`은 샘플 모델이고, 월간 workflow가 생성하는 루트 `trained_models.json`을 이미지에 포함하는 것을 권장합니다.
+
+워크스페이스 루트에서 모델 파일을 준비한 뒤 컨테이너 이미지를 빌드합니다.
+
+```powershell
+docker build --platform linux/amd64 `
+  --build-arg GARCH_MODEL_FILE=trained_models.json `
+  -f Dockerfile `
+  -t stock-rebalancer-lambda .
+```
+
+이미지를 ECR에 올려 Lambda 컨테이너 이미지로 배포하고, Lambda 환경변수에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT`, `KIS_ENV` (`demo` 또는 `real`)를 설정합니다. 계좌 보유 종목에 맞는 이미지 모델이 있으면 그 모델을 사용하고, 빠진 종목만 Yahoo Finance 최근 700일 데이터로 즉시 학습합니다. 새 모델 캐시는 Lambda의 `/tmp`에만 남으므로 cold start 이후에도 유지하려면 월간 이미지 학습 목록에 추가해야 합니다. fallback 학습이 가능하도록 Lambda에 인터넷 egress를 제공하고, 누락 종목이 생길 수 있는 동안 timeout을 최대 900초로 설정하세요. 선택 환경변수 `YAHOO_TICKER_SUFFIX`는 `.KS` (기본값) 또는 `.KQ`로 설정합니다. 실전 주문 제출 기능은 이 Lambda handler에 포함되어 있지 않습니다.
+
+호출 이벤트는 완료된 구간의 관측치를 전달해야 합니다. `interval_index`는 0~3이고, 각 종목에 대한 `realized_returns`와 `realized_variances`를 포함합니다. 마지막 구간(index 3)에는 `realized_daily_returns`도 필요합니다.
+
+```json
+{
+  "interval_index": 0,
+  "realized_returns": {"005930": 0.002},
+  "realized_variances": {"005930": 0.0001}
+}
+```
+
+이 관측치 입력은 GARCH/Kalman 코드의 기존 4구간 데이터 형식을 따릅니다. KIS 잔고/매수가능조회/현금주문 API 경로와 TR ID는 [KIS Developers 공식 포털](https://apiportal.koreainvestment.com/) 및 [한국투자증권 공식 Open API 샘플의 잔고조회](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_balance/inquire_balance.py), [매수가능조회](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_psbl_order/inquire_psbl_order.py), [현금주문](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/order_cash/order_cash.py)를 참고합니다. API 샘플은 매수가능현금에 미수 없는 매수금액 `nrcvb_buy_amt`를 사용하고, 매수가능조회는 1회 최대 1건으로 안내합니다.
+
+## 월간 모델 학습 및 ECR 이미지 배포
+
+`.github/workflows/train-and-release-image.yaml`은 매월 2일 06:00 KST에 실행됩니다. 사전 학습할 티커 목록의 Yahoo Finance 최근 700일 데이터를 학습하고, 모델을 KIS 종목코드 키로 저장해 Docker 이미지에 포함한 뒤 ECR에 `latest`와 날짜별 태그로 푸시합니다. 이 목록은 실행 시점의 계좌 티커를 제한하지 않습니다. Lambda는 실제 계좌 보유 종목으로 리밸런싱하며, 이미지에 모델이 없는 티커는 실행 중 학습합니다. Lambda 주문은 실행하지 않고 새 이미지 release까지만 합니다. 사전 학습에 실패하면 이미지도 푸시되지 않습니다.
+
+GitHub 저장소 설정에서 다음을 지정합니다.
+
+- **Secret**: `AWS_ROLE_ARN` (GitHub Actions OIDC가 맡을 IAM 역할)
+- **Variables**: 필수 `TRAINING_TICKERS` (쉼표 구분 KIS 종목 코드, 예: `005930,000660`), `AWS_REGION`, `ECR_REPOSITORY`; 선택 `YAHOO_TICKER_SUFFIX` (기본 `.KS`, KOSDAQ 종목만 있으면 `.KQ`)
+
+수동 `workflow_dispatch` 실행에서는 `training_tickers` 입력으로 저장소 변수의 사전 학습 목록을 덮어쓸 수 있습니다. 정기 실행은 저장소 변수 `TRAINING_TICKERS`를 사용합니다. AWS 장기 access key/token을 workflow 입력으로 전달하지 않습니다. OIDC가 단기 AWS 자격증명을 발급하므로 IAM 역할의 신뢰 정책과 ECR push 권한을 설정하고, ECR 저장소는 미리 생성해야 합니다. 사전 학습 티커를 Yahoo Finance에서 조회할 수 없거나 학습 가능한 이력이 부족하면 workflow가 실패합니다.
+
+ECR에 새 이미지가 올라와도 이미 생성된 Lambda 함수가 자동으로 새 이미지 digest로 바뀌지는 않습니다. 현재 workflow는 이미지 release까지만 수행하며, Lambda 코드 업데이트는 별도 배포 단계입니다.

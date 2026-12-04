@@ -1,0 +1,311 @@
+import math
+import logging
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+from config import REBALANCE_THRESHOLD
+from kis_client import KISClient
+from main import BUY_CASH_BUFFER, calculate_orders
+
+_LOGGER = logging.getLogger(__name__)
+_DEPLOYED_GARCH_DIR = Path(__file__).with_name("garch")
+_PACKAGED_GARCH_SOURCE_DIR = Path(__file__).with_name("garch_kalman_rebanalcer")
+_LOCAL_GARCH_DIR = Path(__file__).parents[1] / "garch_kalman_rebanalcer"
+
+
+def _ensure_garch_runtime_path():
+    for candidate in (
+        _DEPLOYED_GARCH_DIR,
+        _PACKAGED_GARCH_SOURCE_DIR,
+        _LOCAL_GARCH_DIR,
+    ):
+        if candidate.is_dir():
+            candidate_path = str(candidate)
+            if candidate_path not in sys.path:
+                sys.path.insert(0, candidate_path)
+            return
+    raise RuntimeError("GARCH runtime modules were not found")
+
+
+def _load_garch_runtime():
+    _ensure_garch_runtime_path()
+
+    from model_store import load_trained_models
+    from portfolio import PortfolioRiskAllocator, PortfolioRiskConfig
+
+    return load_trained_models, PortfolioRiskAllocator, PortfolioRiskConfig
+
+
+def _load_garch_training_runtime():
+    _ensure_garch_runtime_path()
+
+    from market_data import fetch_yahoo_data
+    from model_store import save_trained_models
+    from trainer import train_universe
+
+    return fetch_yahoo_data, train_universe, save_trained_models
+
+
+def _number(value, label):
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a finite number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{label} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be a finite number")
+    return number
+
+
+def _validate_observations(event, tickers):
+    interval_index = event.get("interval_index")
+    if (
+        isinstance(interval_index, bool)
+        or not isinstance(interval_index, int)
+        or interval_index not in range(4)
+    ):
+        raise ValueError("interval_index must be an integer from 0 to 3")
+
+    observations = {}
+    for field in ("realized_returns", "realized_variances"):
+        values = event.get(field)
+        if not isinstance(values, dict):
+            raise ValueError(f"{field} must be an object keyed by ticker")
+        missing = sorted(set(tickers) - set(values))
+        if missing:
+            raise ValueError(f"{field} is missing tickers: {', '.join(missing)}")
+        observations[field] = {
+            ticker: _number(values[ticker], f"{field}.{ticker}") for ticker in tickers
+        }
+    if any(value < 0 for value in observations["realized_variances"].values()):
+        raise ValueError("realized_variances must be non-negative")
+
+    daily_returns = event.get("realized_daily_returns")
+    if interval_index == 3:
+        if not isinstance(daily_returns, dict):
+            raise ValueError("realized_daily_returns is required after interval 3")
+        missing = sorted(set(tickers) - set(daily_returns))
+        if missing:
+            raise ValueError(
+                "realized_daily_returns is missing tickers: " + ", ".join(missing)
+            )
+        observations["realized_daily_returns"] = {
+            ticker: _number(daily_returns[ticker], f"realized_daily_returns.{ticker}")
+            for ticker in tickers
+        }
+
+    observations["interval_index"] = interval_index
+    return observations
+
+
+def load_or_train_models_for_holdings(
+    positions,
+    model_path,
+    cache_path,
+    *,
+    model_loader,
+    training_runtime_loader,
+    yahoo_suffix=".KS",
+):
+    cached_models = {}
+    cache_path = Path(cache_path)
+    if cache_path.is_file():
+        cached_models = model_loader(cache_path)
+
+    try:
+        pretrained_models = model_loader(model_path)
+    except FileNotFoundError:
+        _LOGGER.warning("Pretrained model file not found: %s", model_path)
+        pretrained_models = {}
+
+    models = dict(cached_models)
+    models.update(pretrained_models)
+    missing = sorted(set(positions) - set(models))
+    if not missing:
+        return {ticker: models[ticker] for ticker in positions}
+
+    if yahoo_suffix not in {".KS", ".KQ"}:
+        raise ValueError("YAHOO_TICKER_SUFFIX must be '.KS' or '.KQ'")
+    if any(not ticker or "." in ticker for ticker in missing):
+        raise ValueError("Expected KIS ticker codes without Yahoo suffixes")
+
+    _LOGGER.info("Training missing GARCH models for holdings: %s", ", ".join(missing))
+    fetch_yahoo_data, train_universe, save_trained_models = training_runtime_loader()
+    yahoo_to_kis = {f"{ticker}{yahoo_suffix}": ticker for ticker in missing}
+    yahoo_data = fetch_yahoo_data(tuple(yahoo_to_kis), lookback_days=700)
+    if set(yahoo_data) != set(yahoo_to_kis):
+        raise RuntimeError(
+            "Historical data did not include every missing account holding"
+        )
+    training_data = {
+        yahoo_to_kis[yahoo_ticker]: ticker_data
+        for yahoo_ticker, ticker_data in yahoo_data.items()
+    }
+    newly_trained = train_universe(training_data)
+    if set(newly_trained) != set(missing):
+        raise RuntimeError("Training did not produce every missing account model")
+
+    cached_models.update(newly_trained)
+    save_trained_models(
+        cached_models,
+        cache_path,
+        metadata={
+            "source": "lambda_fallback_training",
+            "yahoo_ticker_suffix": yahoo_suffix,
+            "training_tickers": sorted(cached_models),
+        },
+    )
+    models.update(newly_trained)
+    return {ticker: models[ticker] for ticker in positions}
+
+
+def build_order_plan(
+    positions,
+    target_weights,
+    prices,
+    open_orders,
+    orderable_cash,
+):
+    market_values = {
+        ticker: _number(position.get("market_value", 0), f"{ticker}.market_value")
+        for ticker, position in positions.items()
+    }
+    if any(value < 0 for value in market_values.values()):
+        raise RuntimeError("Negative holding value; aborting")
+    total_invested = sum(market_values.values())
+    if total_invested <= 0:
+        raise RuntimeError("No invested assets to allocate")
+
+    cash = _number(orderable_cash, "orderable_cash")
+    if cash < 0:
+        raise RuntimeError("Negative orderable cash; aborting")
+
+    orders = calculate_orders(
+        positions,
+        target_weights,
+        prices,
+        open_orders,
+    )
+
+    buy_budget = cash * (1 - BUY_CASH_BUFFER)
+    initial_buy_budget = buy_budget
+    for order in orders:
+        if order["action"] != "BUY":
+            continue
+
+        desired_qty = order["qty"]
+        affordable_qty = math.floor(max(0.0, buy_budget) / order["price"])
+        order["target_qty"] = desired_qty
+        order["qty"] = min(desired_qty, affordable_qty)
+        order["estimated_cost"] = order["qty"] * order["price"]
+        buy_budget -= order["estimated_cost"]
+
+        if order["qty"] == 0:
+            order["action"] = "BUY BLOCKED (orderable cash)"
+        elif order["qty"] < desired_qty:
+            order["action"] = "BUY LIMITED (orderable cash)"
+
+    return {
+        "invested_assets": total_invested,
+        "orderable_cash": cash,
+        "buy_budget": initial_buy_budget,
+        "orders": orders,
+    }
+
+
+def lambda_handler(event, context):
+    if not isinstance(event, dict):
+        raise ValueError("Lambda event must be an object")
+
+    client = KISClient()
+    positions = client.account_snapshot()
+    if not positions:
+        raise RuntimeError("No current holdings; cannot derive starting weights")
+
+    models_path = Path(
+        os.getenv(
+            "GARCH_MODEL_PATH",
+            str(Path(__file__).with_name("trained_models.json")),
+        )
+    )
+    load_trained_models, PortfolioRiskAllocator, PortfolioRiskConfig = (
+        _load_garch_runtime()
+    )
+    cache_path = os.getenv(
+        "GARCH_MODEL_CACHE_PATH",
+        str(Path(tempfile.gettempdir()) / "trained_models.json"),
+    )
+    models = load_or_train_models_for_holdings(
+        positions,
+        models_path,
+        cache_path,
+        model_loader=load_trained_models,
+        training_runtime_loader=_load_garch_training_runtime,
+        yahoo_suffix=os.getenv("YAHOO_TICKER_SUFFIX", ".KS"),
+    )
+
+    market_values = {
+        ticker: _number(position.get("market_value", 0), f"{ticker}.market_value")
+        for ticker, position in positions.items()
+    }
+    if any(value < 0 for value in market_values.values()):
+        raise RuntimeError("Negative holding value; aborting")
+    invested_assets = sum(market_values.values())
+    if invested_assets <= 0:
+        raise RuntimeError("No invested assets to allocate")
+
+    current_weights = {
+        ticker: market_values[ticker] / invested_assets for ticker in positions
+    }
+    observations = _validate_observations(event, positions)
+
+    allocator = PortfolioRiskAllocator(
+        models,
+        current_weights,
+        PortfolioRiskConfig(rebalance_band=REBALANCE_THRESHOLD),
+    )
+    forecasts = allocator.start_interval(observations["interval_index"])
+    allocation = allocator.finish_interval(
+        prior_forecasts=forecasts,
+        realized_returns=observations["realized_returns"],
+        realized_variances=observations["realized_variances"],
+        completed_interval_index=observations["interval_index"],
+        realized_daily_returns=observations.get("realized_daily_returns"),
+    )
+    target_weights = allocator.apply_rebalance_band(
+        current_weights,
+        allocation["target_weights"],
+    )
+    target_weights = {
+        ticker: float(weight) for ticker, weight in target_weights.items()
+    }
+
+    prices = {ticker: client.latest_price(ticker) for ticker in positions}
+    reference_ticker = next(iter(positions))
+    orderable_cash = client.orderable_cash(
+        reference_ticker,
+        prices[reference_ticker],
+    )
+    plan = build_order_plan(
+        positions,
+        target_weights,
+        prices,
+        client.open_orders(),
+        orderable_cash,
+    )
+
+    return {
+        "dry_run": True,
+        "model_state_persisted": False,
+        "interval_index": observations["interval_index"],
+        "invested_assets": plan["invested_assets"],
+        "orderable_cash": plan["orderable_cash"],
+        "buy_budget": plan["buy_budget"],
+        "current_weights": current_weights,
+        "target_weights": target_weights,
+        "orders": plan["orders"],
+        "risk_signals": allocation["risk_signals"],
+    }

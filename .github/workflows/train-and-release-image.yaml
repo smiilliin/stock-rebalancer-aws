@@ -1,0 +1,93 @@
+name: Train GARCH models and release Lambda image
+
+on:
+  workflow_dispatch:
+    inputs:
+      training_tickers:
+        description: Comma-separated KIS ticker codes (defaults to repository variable)
+        required: false
+        type: string
+
+  # 06:00 KST on the second day of each month; before the market opens.
+  schedule:
+    - cron: "0 21 1 * *"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: stock-rebalancer-model-image
+  cancel-in-progress: false
+
+jobs:
+  train-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      TRAINING_TICKERS: ${{ (github.event_name == 'workflow_dispatch' && inputs.training_tickers) || vars.TRAINING_TICKERS }}
+      YAHOO_TICKER_SUFFIX: ${{ vars.YAHOO_TICKER_SUFFIX || '.KS' }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Setup Python
+        run: uv python install 3.14
+
+      - name: Install training dependencies
+        run: uv sync --locked --group training
+
+      - name: Verify workflow configuration
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+        run: |
+          for name in TRAINING_TICKERS AWS_ROLE_ARN AWS_REGION ECR_REPOSITORY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing required GitHub setting: $name"
+              exit 1
+            fi
+          done
+
+      - name: Run unit tests
+        run: uv run --locked --group training python -m unittest discover -s tests -v
+
+      - name: Train models from configured tickers
+        run: uv run --locked --group training python train_models.py
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set image tags
+        id: image-tags
+        shell: bash
+        run: echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Lambda image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            GARCH_MODEL_FILE=trained_models.json
+          tags: |
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.image-tags.outputs.date }}-${{ github.run_number }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
