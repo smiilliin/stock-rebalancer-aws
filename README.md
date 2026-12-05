@@ -22,9 +22,11 @@ uv run python main.py
 ```
 
 
-## AWS Lambda (GARCH/Kalman 드라이런)
+## AWS Lambda (GARCH/Kalman 리밸런싱)
 
-`lambda_function.py`는 현재 계좌의 보유 종목과 평가액 비중을 전략의 시작 비중으로 삼고, 해당 티커들의 GARCH/Kalman 모델로 새 목표 비중을 계산합니다. 이번 버전은 주문을 제출하지 않고 주문계획만 반환합니다. 호출 이벤트가 구간별 관측치(`realized_returns`, `realized_variances`, 마지막 구간의 `realized_daily_returns`)를 계속 전달해야 하며, 이 관측치를 자동으로 조회하지는 않습니다. 구간 예측값, 업데이트된 GARCH/Kalman 모델 상태, EWMA 위험 상태와 다음에 처리할 구간 번호는 DynamoDB에 저장해 다음 Lambda 실행에서 이어 씁니다. 첫 호출은 `interval_index: 0`으로 시작하고 이후 `0 → 1 → 2 → 3 → 0` 순서로 호출해야 합니다.
+`lambda_function.py`는 현재 계좌의 보유 종목과 평가액 비중을 전략의 시작 비중으로 삼고, 해당 티커들의 GARCH/Kalman 모델로 목표 비중과 주문계획을 계산합니다. 호출 이벤트가 구간별 관측치(`realized_returns`, `realized_variances`, 마지막 구간의 `realized_daily_returns`)를 계속 전달해야 하며, 이 관측치를 자동으로 조회하지는 않습니다. 구간 예측값, 업데이트된 GARCH/Kalman 모델 상태, EWMA 위험 상태와 다음에 처리할 구간 번호는 DynamoDB에 저장해 다음 Lambda 실행에서 이어 씁니다. 첫 호출은 `interval_index: 0`으로 시작하고 이후 `0 → 1 → 2 → 3 → 0` 순서로 호출해야 합니다.
+
+주문 제출은 안전을 위해 기본 비활성화되어 있습니다. 계획만 확인하려면 `KIS_DRY_RUN=true` (기본값), `KIS_ENABLE_ORDERS=false` (기본값)로 둡니다. 모의 주문은 `KIS_DRY_RUN=false`, `KIS_ENABLE_ORDERS=true`, `KIS_ENV=demo`를 모두 명시해야 합니다. 실전 주문은 `KIS_ENV=real`과 함께 `KIS_DRY_RUN=false`, `KIS_ENABLE_ORDERS=true`를 모두 명시해야 합니다. Lambda는 매도 주문을 먼저 제출하고 체결을 최대 90초 확인한 뒤, 잔고·가격·주문가능 현금을 다시 조회해 매수 수량을 계산합니다. 매도 체결을 확인하지 못하거나 잔고상 추가 매도가 필요하면 매수하지 않습니다. 주문 실행 중 Lambda가 실패하거나 매도 확인이 안 된 상태는 DynamoDB에 unresolved 상태로 남으며, KIS 주문/잔고를 수동 확인하기 전까지 다음 interval 처리를 거부합니다. 이때 재실행하기 전에 체결 여부를 반드시 확인하고, 확인 후 DynamoDB의 `state` JSON 문자열에서 `execution_status`를 `submitted`로 바꿔 다음 interval 처리를 재개하세요. Lambda timeout은 sell 체결확인 대기(최대 90초)보다 길게 설정해야 합니다.
 
 Lambda 이미지 빌드에는 두 프로젝트가 같은 워크스페이스에 있어야 합니다. 이미지에 포함된 `trained_models.json`은 사전 학습 모델이며, 현재 계좌의 티커와 맞는 모델이 없더라도 handler는 중단하지 않고 해당 티커를 실행 중 학습합니다. 소스의 `garch_kalman_rebanalcer/trained_models.json`은 샘플 모델이고, 월간 workflow가 생성하는 루트 `trained_models.json`을 이미지에 포함하는 것을 권장합니다.
 
@@ -37,7 +39,7 @@ docker build --platform linux/amd64 `
   -t stock-rebalancer-lambda .
 ```
 
-이미지를 ECR에 올려 Lambda 컨테이너 이미지로 배포하고, Lambda 환경변수에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT`, `KIS_ENV` (`demo` 또는 `real`), `DYNAMODB_TABLE_NAME`을 설정합니다. DynamoDB 테이블은 문자열 파티션 키 `portfolio_id`로 생성하고, Lambda 실행 역할에 해당 테이블의 `dynamodb:GetItem` 및 `dynamodb:PutItem` 권한을 부여하세요. 상태 항목의 `portfolio_id`는 계좌번호의 SHA-256 해시입니다. 계좌 보유 종목에 맞는 이미지 모델이 있으면 그 모델을 사용하고, 빠진 종목만 Yahoo Finance 최근 700일 데이터로 즉시 학습합니다. 새 모델 캐시는 Lambda의 `/tmp`에 임시 보관되고, 처리 완료된 모델 상태는 DynamoDB에 저장됩니다. fallback 학습이 가능하도록 Lambda에 인터넷 egress를 제공하고, 누락 종목이 생길 수 있는 동안 timeout을 최대 900초로 설정하세요. 선택 환경변수 `YAHOO_TICKER_SUFFIX`는 `.KS` (기본값) 또는 `.KQ`로 설정합니다. 실전 주문 제출 기능은 이 Lambda handler에 포함되어 있지 않습니다.
+이미지를 ECR에 올려 Lambda 컨테이너 이미지로 배포하고, Lambda 환경변수에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT`, `KIS_ENV`, `DYNAMODB_TABLE_NAME`, `KIS_DRY_RUN`, `KIS_ENABLE_ORDERS`를 설정합니다. 처음에는 `KIS_ENV=demo`, `KIS_DRY_RUN=true`, `KIS_ENABLE_ORDERS=false`로 계획을 검증하세요. DynamoDB 테이블은 문자열 파티션 키 `portfolio_id`로 생성하고, Lambda 실행 역할에 해당 테이블의 `dynamodb:GetItem` 및 `dynamodb:PutItem` 권한을 부여하세요. 상태 항목의 `portfolio_id`는 계좌번호의 SHA-256 해시입니다. 계좌 보유 종목에 맞는 이미지 모델이 있으면 그 모델을 사용하고, 빠진 종목만 Yahoo Finance 최근 700일 데이터로 즉시 학습합니다. 새 모델 캐시는 Lambda의 `/tmp`에 임시 보관되고, 처리 완료된 모델 상태는 DynamoDB에 저장됩니다. fallback 학습이 가능하도록 Lambda에 인터넷 egress를 제공하고, sell 체결확인(최대 90초)과 누락 종목 학습을 고려해 Lambda timeout을 최대 900초로 설정하세요. 선택 환경변수 `YAHOO_TICKER_SUFFIX`는 `.KS` (기본값) 또는 `.KQ`로 설정합니다.
 
 호출 이벤트는 완료된 구간의 관측치를 전달해야 합니다. `interval_index`는 0~3이고, 각 종목에 대한 `realized_returns`와 `realized_variances`를 포함합니다. 마지막 구간(index 3)에는 `realized_daily_returns`도 필요합니다.
 
@@ -53,7 +55,7 @@ docker build --platform linux/amd64 `
 
 ## 월간 모델 학습 및 ECR 이미지 배포
 
-`.github/workflows/train-and-release-image.yaml`은 매월 2일 06:00 KST에 실행됩니다. 사전 학습할 티커 목록이 있으면 Yahoo Finance 최근 700일 데이터를 학습하고, 모델을 Docker 이미지에 포함해 ECR에 `latest`와 날짜별 태그로 푸시합니다. 목록이 비어 있으면 사전 학습만 건너뛰고, 빈 모델 목록을 이미지에 넣어 release합니다. Lambda 호환을 위해 `linux/amd64` 단일 플랫폼으로 빌드하고 Buildx provenance를 비활성화합니다. 이 목록은 실행 시점의 계좌 티커를 제한하지 않습니다. Lambda는 실제 계좌 보유 종목으로 리밸런싱하며, 이미지에 모델이 없는 티커는 실행 중 학습합니다. Lambda 주문은 실행하지 않고 새 이미지 release까지만 합니다. 목록이 설정되어 있을 때 사전 학습에 실패하면 이미지도 푸시되지 않습니다.
+`.github/workflows/train-and-release-image.yaml`은 매월 2일 06:00 KST에 실행됩니다. 사전 학습할 티커 목록이 있으면 Yahoo Finance 최근 700일 데이터를 학습하고, 모델을 Docker 이미지에 포함해 ECR에 `latest`와 날짜별 태그로 푸시합니다. 목록이 비어 있으면 사전 학습만 건너뛰고, 빈 모델 목록을 이미지에 넣어 release합니다. Lambda 호환을 위해 `linux/amd64` 단일 플랫폼으로 빌드하고 Buildx provenance를 비활성화합니다. 이 목록은 실행 시점의 계좌 티커를 제한하지 않습니다. Lambda는 실제 계좌 보유 종목으로 리밸런싱하며, 이미지에 모델이 없는 티커는 실행 중 학습합니다. 이 GitHub workflow는 Lambda를 호출하거나 주문을 제출하지 않고 새 이미지를 release하기만 합니다. 목록이 설정되어 있을 때 사전 학습에 실패하면 이미지도 푸시되지 않습니다.
 
 GitHub 저장소 설정에서 다음을 지정합니다.
 
@@ -62,4 +64,4 @@ GitHub 저장소 설정에서 다음을 지정합니다.
 
 수동 `workflow_dispatch` 실행에서는 `training_tickers` 입력으로 저장소 변수의 사전 학습 목록을 덮어쓸 수 있습니다. 정기 실행은 저장소 변수 `TRAINING_TICKERS`를 사용합니다. AWS 장기 access key/token을 workflow 입력으로 전달하지 않습니다. OIDC가 단기 AWS 자격증명을 발급하므로 IAM 역할의 신뢰 정책과 ECR push 권한을 설정하고, ECR 저장소는 미리 생성해야 합니다. 이 저장소에서 GitHub가 발급한 현재 OIDC `sub`는 `repo:smiilliin@121614843/stock-rebalancer-aws@1483415431:ref:refs/heads/master`입니다. IAM 역할의 `token.actions.githubusercontent.com:sub` 조건은 workflow 실행 로그에 나온 값과 정확히 일치해야 합니다. 사전 학습 티커를 Yahoo Finance에서 조회할 수 없거나 학습 가능한 이력이 부족하면 workflow가 실패합니다.
 
-ECR에 새 이미지가 올라와도 이미 생성된 Lambda 함수가 자동으로 새 이미지 digest로 바뀌지는 않습니다. 현재 workflow는 이미지 release까지만 수행하며, Lambda 코드 업데이트는 별도 배포 단계입니다.
+ECR에 새 이미지가 올라와도 이미 생성된 Lambda 함수가 자동으로 새 이미지 digest로 바뀌지는 않습니다. 현재 workflow는 이미지 release까지만 수행하며, Lambda 코드 업데이트는 별도 배포 단계입니다. workflow 자체는 Lambda 호출이나 주문 제출을 실행하지 않습니다.

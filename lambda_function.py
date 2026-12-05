@@ -9,7 +9,7 @@ import tempfile
 
 from config import REBALANCE_THRESHOLD
 from kis_client import KISClient
-from main import BUY_CASH_BUFFER, calculate_orders
+from main import BUY_CASH_BUFFER, calculate_orders, wait_for_full_sells
 
 _LOGGER = logging.getLogger(__name__)
 _DEPLOYED_GARCH_DIR = Path(__file__).with_name("garch")
@@ -123,6 +123,15 @@ def _deserialize_models(serialized, model_loader):
         path = Path(directory) / "models.json"
         path.write_text(serialized, encoding="utf-8")
         return model_loader(path)
+
+
+def _environment_flag(name, default):
+    value = os.getenv(name, default).lower()
+    if value in {"1", "true", "yes"}:
+        return True
+    if value in {"0", "false", "no"}:
+        return False
+    raise ValueError(f"{name} must be true or false")
 
 
 def _number(value, label):
@@ -245,6 +254,8 @@ def build_order_plan(
     prices,
     open_orders,
     orderable_cash,
+    *,
+    portfolio_equity=None,
 ):
     market_values = {
         ticker: _number(position.get("market_value", 0), f"{ticker}.market_value")
@@ -255,6 +266,13 @@ def build_order_plan(
     total_invested = sum(market_values.values())
     if total_invested <= 0:
         raise RuntimeError("No invested assets to allocate")
+    allocation_equity = (
+        total_invested
+        if portfolio_equity is None
+        else _number(portfolio_equity, "portfolio_equity")
+    )
+    if allocation_equity <= 0:
+        raise RuntimeError("Invalid portfolio equity")
 
     cash = _number(orderable_cash, "orderable_cash")
     if cash < 0:
@@ -265,6 +283,7 @@ def build_order_plan(
         target_weights,
         prices,
         open_orders,
+        portfolio_equity=allocation_equity,
     )
 
     buy_budget = cash * (1 - BUY_CASH_BUFFER)
@@ -293,9 +312,64 @@ def build_order_plan(
     }
 
 
+def _submit_rebalance_orders(client, positions, target_weights, plan):
+    submitted = []
+    sells = [
+        order
+        for order in plan["orders"]
+        if order["action"] == "SELL" and order["qty"] > 0
+    ]
+    for order in sells:
+        client.submit_market_order(order["symbol"], "SELL", order["qty"])
+        submitted.append(
+            {"symbol": order["symbol"], "side": "SELL", "qty": order["qty"]}
+        )
+
+    if sells:
+        if not wait_for_full_sells(client, sells, positions):
+            return submitted, "sell_fill_unconfirmed", plan
+
+        positions = client.account_snapshot()
+        if not positions:
+            raise RuntimeError("No holdings remain after sell orders")
+        prices = {ticker: client.latest_price(ticker) for ticker in positions}
+        reference_ticker = next(iter(positions))
+        orderable_cash = client.orderable_cash(
+            reference_ticker,
+            prices[reference_ticker],
+        )
+        plan = build_order_plan(
+            positions,
+            target_weights,
+            prices,
+            client.open_orders(),
+            orderable_cash,
+            portfolio_equity=plan["invested_assets"],
+        )
+        if any(order["action"] == "SELL" for order in plan["orders"]):
+            return submitted, "sell_rebalance_pending", plan
+
+    for order in plan["orders"]:
+        if not order["action"].startswith("BUY") or order["qty"] <= 0:
+            continue
+        client.submit_market_order(order["symbol"], "BUY", order["qty"])
+        submitted.append(
+            {"symbol": order["symbol"], "side": "BUY", "qty": order["qty"]}
+        )
+
+    return submitted, "submitted", plan
+
+
 def lambda_handler(event, context):
     if not isinstance(event, dict):
         raise ValueError("Lambda event must be an object")
+
+    dry_run = _environment_flag("KIS_DRY_RUN", "true")
+    enable_orders = _environment_flag("KIS_ENABLE_ORDERS", "false")
+    if not dry_run and not enable_orders:
+        raise RuntimeError(
+            "Live orders disabled. Set KIS_ENABLE_ORDERS=true to enable."
+        )
 
     state_table = _get_state_table()
     client = KISClient()
@@ -317,6 +391,15 @@ def lambda_handler(event, context):
         if interval_index != expected_interval:
             raise ValueError(
                 f"Expected interval_index {expected_interval}, got {interval_index}"
+            )
+        if persisted_state.get("execution_status") in {
+            "submitting",
+            "sell_fill_unconfirmed",
+            "sell_rebalance_pending",
+        }:
+            raise RuntimeError(
+                "Previous live order status is unresolved; reconcile KIS orders "
+                "before processing another interval"
             )
 
     models_path = Path(
@@ -413,27 +496,44 @@ def lambda_handler(event, context):
         client.open_orders(),
         orderable_cash,
     )
-    _save_portfolio_state(
-        state_table,
-        portfolio_id,
-        state_version,
-        {
-            "expected_interval_index": (interval_index + 1) % 4,
-            "models_json": _serialize_models(models, save_trained_models),
-            "next_interval_forecasts": allocation["next_interval_forecasts"],
-            "ewma_risk": allocator.ewma_risk,
-        },
-    )
+    next_state = {
+        "expected_interval_index": (interval_index + 1) % 4,
+        "models_json": _serialize_models(models, save_trained_models),
+        "next_interval_forecasts": allocation["next_interval_forecasts"],
+        "ewma_risk": allocator.ewma_risk,
+        "execution_status": "submitting" if not dry_run else "dry_run",
+    }
+    _save_portfolio_state(state_table, portfolio_id, state_version, next_state)
+
+    submitted_orders = []
+    order_status = "dry_run"
+    if not dry_run:
+        submitted_orders, order_status, plan = _submit_rebalance_orders(
+            client,
+            positions,
+            target_weights,
+            plan,
+        )
+        next_state["execution_status"] = order_status
+        next_state["submitted_orders"] = submitted_orders
+        _save_portfolio_state(
+            state_table,
+            portfolio_id,
+            state_version + 1,
+            next_state,
+        )
 
     return {
-        "dry_run": True,
+        "dry_run": dry_run,
         "model_state_persisted": True,
         "interval_index": interval_index,
+        "order_status": order_status,
         "invested_assets": plan["invested_assets"],
         "orderable_cash": plan["orderable_cash"],
         "buy_budget": plan["buy_budget"],
         "current_weights": current_weights,
         "target_weights": target_weights,
         "orders": plan["orders"],
+        "submitted_orders": submitted_orders,
         "risk_signals": allocation["risk_signals"],
     }
