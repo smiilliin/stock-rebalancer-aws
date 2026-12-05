@@ -90,7 +90,14 @@ def build_unexpected_sell_orders(positions, target_weights, open_orders):
     return orders
 
 
-def calculate_orders(positions, target_weights, prices, open_orders):
+def calculate_orders(
+    positions,
+    target_weights,
+    prices,
+    open_orders,
+    *,
+    portfolio_equity=None,
+):
     unexpected = set(positions) - set(target_weights)
     if unexpected:
         raise RuntimeError(
@@ -100,7 +107,9 @@ def calculate_orders(positions, target_weights, prices, open_orders):
 
     invested_equity = sum(p.get("market_value", 0.0) for p in positions.values())
 
-    portfolio_equity = invested_equity
+    portfolio_equity = (
+        invested_equity if portfolio_equity is None else portfolio_equity
+    )
 
     if portfolio_equity <= 0:
         raise RuntimeError("No invested assets to allocate")
