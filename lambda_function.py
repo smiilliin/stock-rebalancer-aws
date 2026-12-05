@@ -1,5 +1,7 @@
-import math
+import hashlib
+import json
 import logging
+import math
 import os
 from pathlib import Path
 import sys
@@ -32,10 +34,15 @@ def _ensure_garch_runtime_path():
 def _load_garch_runtime():
     _ensure_garch_runtime_path()
 
-    from model_store import load_trained_models
+    from model_store import load_trained_models, save_trained_models
     from portfolio import PortfolioRiskAllocator, PortfolioRiskConfig
 
-    return load_trained_models, PortfolioRiskAllocator, PortfolioRiskConfig
+    return (
+        load_trained_models,
+        save_trained_models,
+        PortfolioRiskAllocator,
+        PortfolioRiskConfig,
+    )
 
 
 def _load_garch_training_runtime():
@@ -46,6 +53,76 @@ def _load_garch_training_runtime():
     from trainer import train_universe
 
     return fetch_yahoo_data, train_universe, save_trained_models
+
+
+def _get_state_table():
+    table_name = os.getenv("DYNAMODB_TABLE_NAME")
+    if not table_name:
+        raise RuntimeError("DYNAMODB_TABLE_NAME must be configured")
+
+    import boto3
+
+    return boto3.resource("dynamodb").Table(table_name)
+
+
+def _portfolio_id(account):
+    return hashlib.sha256(account.encode("ascii")).hexdigest()
+
+
+def _load_portfolio_state(table, portfolio_id):
+    response = table.get_item(
+        Key={"portfolio_id": portfolio_id},
+        ConsistentRead=True,
+    )
+    item = response.get("Item")
+    if item is None:
+        return 0, None
+
+    raw_version = item.get("version")
+    try:
+        version = int(raw_version)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError("DynamoDB portfolio state has an invalid version") from exc
+    if isinstance(raw_version, bool) or version < 1 or version != raw_version:
+        raise RuntimeError("DynamoDB portfolio state has an invalid version")
+    state = json.loads(item["state"])
+    if not isinstance(state, dict):
+        raise RuntimeError("DynamoDB portfolio state must be a JSON object")
+    return version, state
+
+
+def _save_portfolio_state(table, portfolio_id, expected_version, state):
+    item = {
+        "portfolio_id": portfolio_id,
+        "version": expected_version + 1,
+        "state": json.dumps(state, allow_nan=False, separators=(",", ":")),
+    }
+    if expected_version == 0:
+        table.put_item(
+            Item=item,
+            ConditionExpression="attribute_not_exists(portfolio_id)",
+        )
+    else:
+        table.put_item(
+            Item=item,
+            ConditionExpression="#version = :expected_version",
+            ExpressionAttributeNames={"#version": "version"},
+            ExpressionAttributeValues={":expected_version": expected_version},
+        )
+
+
+def _serialize_models(models, save_models):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "models.json"
+        save_models(models, path)
+        return path.read_text(encoding="utf-8")
+
+
+def _deserialize_models(serialized, model_loader):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "models.json"
+        path.write_text(serialized, encoding="utf-8")
+        return model_loader(path)
 
 
 def _number(value, label):
@@ -220,10 +297,27 @@ def lambda_handler(event, context):
     if not isinstance(event, dict):
         raise ValueError("Lambda event must be an object")
 
+    state_table = _get_state_table()
     client = KISClient()
     positions = client.account_snapshot()
     if not positions:
         raise RuntimeError("No current holdings; cannot derive starting weights")
+    observations = _validate_observations(event, positions)
+
+    portfolio_id = _portfolio_id(client.account)
+    state_version, persisted_state = _load_portfolio_state(
+        state_table,
+        portfolio_id,
+    )
+    interval_index = observations["interval_index"]
+    if persisted_state is None and interval_index != 0:
+        raise ValueError("The first persisted interval must have interval_index 0")
+    if persisted_state is not None:
+        expected_interval = persisted_state.get("expected_interval_index")
+        if interval_index != expected_interval:
+            raise ValueError(
+                f"Expected interval_index {expected_interval}, got {interval_index}"
+            )
 
     models_path = Path(
         os.getenv(
@@ -231,9 +325,12 @@ def lambda_handler(event, context):
             str(Path(__file__).with_name("trained_models.json")),
         )
     )
-    load_trained_models, PortfolioRiskAllocator, PortfolioRiskConfig = (
-        _load_garch_runtime()
-    )
+    (
+        load_trained_models,
+        save_trained_models,
+        PortfolioRiskAllocator,
+        PortfolioRiskConfig,
+    ) = _load_garch_runtime()
     cache_path = os.getenv(
         "GARCH_MODEL_CACHE_PATH",
         str(Path(tempfile.gettempdir()) / "trained_models.json"),
@@ -246,6 +343,12 @@ def lambda_handler(event, context):
         training_runtime_loader=_load_garch_training_runtime,
         yahoo_suffix=os.getenv("YAHOO_TICKER_SUFFIX", ".KS"),
     )
+    if persisted_state is not None:
+        persisted_models = _deserialize_models(
+            persisted_state["models_json"],
+            load_trained_models,
+        )
+        models.update(persisted_models)
 
     market_values = {
         ticker: _number(position.get("market_value", 0), f"{ticker}.market_value")
@@ -260,14 +363,28 @@ def lambda_handler(event, context):
     current_weights = {
         ticker: market_values[ticker] / invested_assets for ticker in positions
     }
-    observations = _validate_observations(event, positions)
 
     allocator = PortfolioRiskAllocator(
         models,
         current_weights,
         PortfolioRiskConfig(rebalance_band=REBALANCE_THRESHOLD),
     )
-    forecasts = allocator.start_interval(observations["interval_index"])
+    allocator.ewma_risk.update(
+        persisted_state.get("ewma_risk", {})
+        if persisted_state is not None
+        else {}
+    )
+    forecasts = (
+        persisted_state["next_interval_forecasts"]
+        if persisted_state is not None
+        else allocator.start_interval(interval_index)
+    )
+    forecasts = {
+        ticker: forecasts[ticker]
+        if ticker in forecasts
+        else models[ticker].forecast_interval(interval_index)
+        for ticker in positions
+    }
     allocation = allocator.finish_interval(
         prior_forecasts=forecasts,
         realized_returns=observations["realized_returns"],
@@ -296,11 +413,22 @@ def lambda_handler(event, context):
         client.open_orders(),
         orderable_cash,
     )
+    _save_portfolio_state(
+        state_table,
+        portfolio_id,
+        state_version,
+        {
+            "expected_interval_index": (interval_index + 1) % 4,
+            "models_json": _serialize_models(models, save_trained_models),
+            "next_interval_forecasts": allocation["next_interval_forecasts"],
+            "ewma_risk": allocator.ewma_risk,
+        },
+    )
 
     return {
         "dry_run": True,
-        "model_state_persisted": False,
-        "interval_index": observations["interval_index"],
+        "model_state_persisted": True,
+        "interval_index": interval_index,
         "invested_assets": plan["invested_assets"],
         "orderable_cash": plan["orderable_cash"],
         "buy_budget": plan["buy_budget"],

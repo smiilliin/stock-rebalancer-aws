@@ -126,22 +126,34 @@ class TestLambdaOrderPlan(unittest.TestCase):
 
     def test_handler_returns_dry_run_plan_with_cash_only_as_buy_limit(self):
         class FakeAllocator:
+            start_calls = []
+            prior_forecasts = []
+
             def __init__(self, models, weights, config):
                 self.weights = weights
+                self.ewma_risk = {}
 
             def start_interval(self, interval_index):
-                return {}
+                self.start_calls.append(interval_index)
+                return {"AAA": {"mu": 0.01}, "BBB": {"mu": 0.02}}
 
             def finish_interval(self, **kwargs):
+                self.prior_forecasts.append(kwargs["prior_forecasts"])
                 return {
                     "target_weights": {"AAA": 0.25, "BBB": 0.75},
                     "risk_signals": {},
+                    "next_interval_forecasts": {
+                        "AAA": {"mu": 0.03},
+                        "BBB": {"mu": 0.04},
+                    },
                 }
 
             def apply_rebalance_band(self, current_weights, target_weights):
                 return target_weights
 
         class FakeClient:
+            account = "1234567801"
+
             def account_snapshot(self):
                 return {
                     "AAA": {"qty": 100, "market_value": 1000},
@@ -157,13 +169,40 @@ class TestLambdaOrderPlan(unittest.TestCase):
             def open_orders(self):
                 return []
 
-        with patch(
+        class FakeTable:
+            def __init__(self):
+                self.item = None
+
+            def get_item(self, **kwargs):
+                return {"Item": self.item} if self.item else {}
+
+            def put_item(self, **kwargs):
+                if kwargs["ConditionExpression"] == "attribute_not_exists(portfolio_id)":
+                    if self.item is not None:
+                        raise AssertionError("Expected a new state item")
+                else:
+                    self.assert_expected_version(kwargs)
+                self.item = kwargs["Item"]
+
+            def assert_expected_version(self, kwargs):
+                expected_version = kwargs["ExpressionAttributeValues"][
+                    ":expected_version"
+                ]
+                if self.item["version"] != expected_version:
+                    raise AssertionError("Unexpected state version")
+
+        table = FakeTable()
+        with patch("lambda_function._get_state_table", return_value=table), patch(
             "lambda_function._load_garch_runtime",
             return_value=(
                 lambda path: {"AAA": object(), "BBB": object()},
+                lambda models, path: None,
                 FakeAllocator,
                 lambda **kwargs: object(),
             ),
+        ), patch(
+            "lambda_function._serialize_models",
+            return_value='{"models":{}}',
         ), patch("lambda_function.KISClient", return_value=FakeClient()):
             result = lambda_handler(
                 {
@@ -173,8 +212,28 @@ class TestLambdaOrderPlan(unittest.TestCase):
                 },
                 None,
             )
+            next_result = lambda_handler(
+                {
+                    "interval_index": 1,
+                    "realized_returns": {"AAA": 0.02, "BBB": 0.01},
+                    "realized_variances": {"AAA": 0.0002, "BBB": 0.0001},
+                },
+                None,
+            )
 
         self.assertTrue(result["dry_run"])
+        self.assertTrue(result["model_state_persisted"])
+        self.assertTrue(next_result["model_state_persisted"])
+        self.assertEqual(table.item["version"], 2)
+        self.assertEqual(FakeAllocator.start_calls, [0])
+        self.assertEqual(
+            FakeAllocator.prior_forecasts[1],
+            {"AAA": {"mu": 0.03}, "BBB": {"mu": 0.04}},
+        )
+        self.assertEqual(
+            json.loads(table.item["state"])["expected_interval_index"],
+            2,
+        )
         self.assertEqual(result["invested_assets"], 2000)
         self.assertEqual(result["orderable_cash"], 100)
         self.assertEqual(result["orders"][0]["target_value"], 500)
