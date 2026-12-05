@@ -24,7 +24,7 @@ uv run python main.py
 
 ## AWS Lambda (GARCH/Kalman 드라이런)
 
-`lambda_function.py`는 현재 계좌의 보유 종목과 평가액 비중을 전략의 시작 비중으로 삼고, 해당 티커들의 저장된 GARCH/Kalman 모델로 새 목표 비중을 계산합니다. 이번 버전은 주문을 제출하지 않고 주문계획만 반환합니다. 모델 상태도 Lambda 실행 간 저장하지 않습니다.
+`lambda_function.py`는 현재 계좌의 보유 종목과 평가액 비중을 전략의 시작 비중으로 삼고, 해당 티커들의 GARCH/Kalman 모델로 새 목표 비중을 계산합니다. 이번 버전은 주문을 제출하지 않고 주문계획만 반환합니다. 호출 이벤트가 구간별 관측치(`realized_returns`, `realized_variances`, 마지막 구간의 `realized_daily_returns`)를 계속 전달해야 하며, 이 관측치를 자동으로 조회하지는 않습니다. 구간 예측값, 업데이트된 GARCH/Kalman 모델 상태, EWMA 위험 상태와 다음에 처리할 구간 번호는 DynamoDB에 저장해 다음 Lambda 실행에서 이어 씁니다. 첫 호출은 `interval_index: 0`으로 시작하고 이후 `0 → 1 → 2 → 3 → 0` 순서로 호출해야 합니다.
 
 Lambda 이미지 빌드에는 두 프로젝트가 같은 워크스페이스에 있어야 합니다. 이미지에 포함된 `trained_models.json`은 사전 학습 모델이며, 현재 계좌의 티커와 맞는 모델이 없더라도 handler는 중단하지 않고 해당 티커를 실행 중 학습합니다. 소스의 `garch_kalman_rebanalcer/trained_models.json`은 샘플 모델이고, 월간 workflow가 생성하는 루트 `trained_models.json`을 이미지에 포함하는 것을 권장합니다.
 
@@ -37,7 +37,7 @@ docker build --platform linux/amd64 `
   -t stock-rebalancer-lambda .
 ```
 
-이미지를 ECR에 올려 Lambda 컨테이너 이미지로 배포하고, Lambda 환경변수에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT`, `KIS_ENV` (`demo` 또는 `real`)를 설정합니다. 계좌 보유 종목에 맞는 이미지 모델이 있으면 그 모델을 사용하고, 빠진 종목만 Yahoo Finance 최근 700일 데이터로 즉시 학습합니다. 새 모델 캐시는 Lambda의 `/tmp`에만 남으므로 cold start 이후에도 유지하려면 월간 이미지 학습 목록에 추가해야 합니다. fallback 학습이 가능하도록 Lambda에 인터넷 egress를 제공하고, 누락 종목이 생길 수 있는 동안 timeout을 최대 900초로 설정하세요. 선택 환경변수 `YAHOO_TICKER_SUFFIX`는 `.KS` (기본값) 또는 `.KQ`로 설정합니다. 실전 주문 제출 기능은 이 Lambda handler에 포함되어 있지 않습니다.
+이미지를 ECR에 올려 Lambda 컨테이너 이미지로 배포하고, Lambda 환경변수에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT`, `KIS_ENV` (`demo` 또는 `real`), `DYNAMODB_TABLE_NAME`을 설정합니다. DynamoDB 테이블은 문자열 파티션 키 `portfolio_id`로 생성하고, Lambda 실행 역할에 해당 테이블의 `dynamodb:GetItem` 및 `dynamodb:PutItem` 권한을 부여하세요. 상태 항목의 `portfolio_id`는 계좌번호의 SHA-256 해시입니다. 계좌 보유 종목에 맞는 이미지 모델이 있으면 그 모델을 사용하고, 빠진 종목만 Yahoo Finance 최근 700일 데이터로 즉시 학습합니다. 새 모델 캐시는 Lambda의 `/tmp`에 임시 보관되고, 처리 완료된 모델 상태는 DynamoDB에 저장됩니다. fallback 학습이 가능하도록 Lambda에 인터넷 egress를 제공하고, 누락 종목이 생길 수 있는 동안 timeout을 최대 900초로 설정하세요. 선택 환경변수 `YAHOO_TICKER_SUFFIX`는 `.KS` (기본값) 또는 `.KQ`로 설정합니다. 실전 주문 제출 기능은 이 Lambda handler에 포함되어 있지 않습니다.
 
 호출 이벤트는 완료된 구간의 관측치를 전달해야 합니다. `interval_index`는 0~3이고, 각 종목에 대한 `realized_returns`와 `realized_variances`를 포함합니다. 마지막 구간(index 3)에는 `realized_daily_returns`도 필요합니다.
 
