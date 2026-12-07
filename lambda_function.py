@@ -282,6 +282,18 @@ def _number(value, label):
     return number
 
 
+def _log_rebalance_event(event_name, context, **fields):
+    record = {
+        "event": event_name,
+        "request_id": getattr(context, "aws_request_id", None),
+        **fields,
+    }
+    _LOGGER.info(
+        "%s",
+        json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False),
+    )
+
+
 def _session_date(event):
     value = event.get("session_date")
     if value is None:
@@ -624,6 +636,17 @@ def lambda_handler(event, context):
                     f"Expected interval_index {expected_interval} for session "
                     f"{session_date}, got {interval_index}"
                 )
+        _log_rebalance_event(
+            "rebalance_observations",
+            context,
+            session_date=session_date,
+            interval_index=interval_index,
+            source="event" if observation_event is event else "kis",
+            tickers=sorted(positions),
+            realized_returns=observations["realized_returns"],
+            realized_variances=observations["realized_variances"],
+            realized_daily_returns=observations.get("realized_daily_returns"),
+        )
 
         with _log_stage("load_or_train_models"):
             models_path = Path(
@@ -712,6 +735,19 @@ def lambda_handler(event, context):
             target_weights = {
                 ticker: float(weight) for ticker, weight in target_weights.items()
             }
+        _log_rebalance_event(
+            "rebalance_allocation",
+            context,
+            session_date=session_date,
+            interval_index=interval_index,
+            current_weights=current_weights,
+            forecasts=forecasts,
+            risk_signals=allocation["risk_signals"],
+            raw_target_weights=allocation["target_weights"],
+            target_weights_after_rebalance_band=target_weights,
+            rebalance_band=REBALANCE_THRESHOLD,
+            ewma_risk=allocator.ewma_risk,
+        )
 
         with _log_stage("fetch_quotes_and_build_order_plan"):
             prices = {
@@ -729,6 +765,33 @@ def lambda_handler(event, context):
                 client.open_orders(),
                 orderable_cash,
             )
+        actionable_orders = [
+            order
+            for order in plan["orders"]
+            if order["qty"] > 0
+            and (order["action"] == "SELL" or order["action"].startswith("BUY"))
+        ]
+        order_decision = (
+            "dry_run_only"
+            if dry_run
+            else "submit_orders"
+            if actionable_orders
+            else "no_orders_required"
+        )
+        _log_rebalance_event(
+            "rebalance_order_plan",
+            context,
+            session_date=session_date,
+            interval_index=interval_index,
+            decision=order_decision,
+            dry_run=dry_run,
+            orders_enabled=enable_orders,
+            invested_assets=plan["invested_assets"],
+            orderable_cash=plan["orderable_cash"],
+            buy_budget=plan["buy_budget"],
+            prices=prices,
+            orders=plan["orders"],
+        )
         next_interval_index = (interval_index + 1) % _INTERVAL_COUNT
         with _log_stage("serialize_next_state"):
             next_state = {
@@ -800,6 +863,17 @@ def lambda_handler(event, context):
             "submitted_orders": submitted_orders,
             "risk_signals": allocation["risk_signals"],
         }
+        _log_rebalance_event(
+            "rebalance_execution",
+            context,
+            session_date=session_date,
+            interval_index=interval_index,
+            dry_run=dry_run,
+            order_status=order_status,
+            submitted_orders=submitted_orders,
+            next_interval_index=next_interval_index,
+            session_complete=next_state["session_complete"],
+        )
         return result
     finally:
         _LOGGER.info(
