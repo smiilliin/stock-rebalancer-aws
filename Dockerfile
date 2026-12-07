@@ -10,6 +10,7 @@ COPY lambda_function.py ${LAMBDA_TASK_ROOT}/lambda_function.py
 COPY main.py ${LAMBDA_TASK_ROOT}/main.py
 COPY config.py ${LAMBDA_TASK_ROOT}/config.py
 COPY kis_client.py ${LAMBDA_TASK_ROOT}/kis_client.py
+COPY market_observations.py ${LAMBDA_TASK_ROOT}/market_observations.py
 RUN mkdir -p ${LAMBDA_TASK_ROOT}/garch
 COPY garch_kalman_rebanalcer/models.py \
     garch_kalman_rebanalcer/garch_student_t.py \

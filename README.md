@@ -24,9 +24,9 @@ uv run python main.py
 
 ## AWS Lambda (GARCH/Kalman 리밸런싱)
 
-`lambda_function.py`는 현재 계좌의 보유 종목과 평가액 비중을 전략의 시작 비중으로 삼고, 해당 티커들의 GARCH/Kalman 모델로 목표 비중과 주문계획을 계산합니다. 호출 이벤트가 구간별 관측치(`realized_returns`, `realized_variances`, 마지막 구간의 `realized_daily_returns`)를 계속 전달해야 하며, 이 관측치를 자동으로 조회하지는 않습니다. 구간 예측값, 업데이트된 GARCH/Kalman 모델 상태, EWMA 위험 상태와 다음에 처리할 구간 번호는 DynamoDB에 저장해 다음 Lambda 실행에서 이어 씁니다. 첫 호출은 `interval_index: 0`으로 시작하고 이후 `0 → 1 → 2 → 3 → 0` 순서로 호출해야 합니다.
+`lambda_function.py`는 현재 계좌의 보유 종목과 평가액 비중을 전략의 시작 비중으로 삼고, 해당 티커들의 GARCH/Kalman 모델로 목표 비중과 주문계획을 계산합니다. 관측값이 이벤트에 없으면 KIS 국내주식 분봉/일봉 API에서 데이터를 가져와 `realized_returns`, `realized_variances`, 마지막 구간의 `realized_daily_returns`를 계산합니다. 직접 입력한 관측값도 테스트용으로 사용할 수 있습니다. 구간 예측값, 업데이트된 GARCH/Kalman 모델 상태, EWMA 위험 상태, 거래일(KST)과 다음에 처리할 구간 번호는 DynamoDB에 저장합니다. `interval_index`를 이벤트에서 생략하면 DynamoDB의 다음 구간 번호를 사용하며, 새 거래일에는 0부터 다시 시작합니다. 해당 구간의 처리가 성공한 뒤에만 다음 번호로 진행하고, 4번 구간까지 완료한 날에는 중복 실행을 거부합니다.
 
-주문 제출은 안전을 위해 기본 비활성화되어 있습니다. 계획만 확인하려면 `KIS_DRY_RUN=true` (기본값), `KIS_ENABLE_ORDERS=false` (기본값)로 둡니다. 모의 주문은 `KIS_DRY_RUN=false`, `KIS_ENABLE_ORDERS=true`, `KIS_ENV=demo`를 모두 명시해야 합니다. 실전 주문은 `KIS_ENV=real`과 함께 `KIS_DRY_RUN=false`, `KIS_ENABLE_ORDERS=true`를 모두 명시해야 합니다. Lambda는 매도 주문을 먼저 제출하고 체결을 최대 90초 확인한 뒤, 잔고·가격·주문가능 현금을 다시 조회해 매수 수량을 계산합니다. 매도 체결을 확인하지 못하거나 잔고상 추가 매도가 필요하면 매수하지 않습니다. 주문 실행 중 Lambda가 실패하거나 매도 확인이 안 된 상태는 DynamoDB에 unresolved 상태로 남으며, KIS 주문/잔고를 수동 확인하기 전까지 다음 interval 처리를 거부합니다. 이때 재실행하기 전에 체결 여부를 반드시 확인하고, 확인 후 DynamoDB의 `state` JSON 문자열에서 `execution_status`를 `submitted`로 바꿔 다음 interval 처리를 재개하세요. Lambda timeout은 sell 체결확인 대기(최대 90초)보다 길게 설정해야 합니다.
+주문 제출은 안전을 위해 기본 비활성화되어 있습니다. 계획만 확인하려면 `KIS_DRY_RUN=true` (기본값), `KIS_ENABLE_ORDERS=false` (기본값)로 둡니다. 모의 주문은 `KIS_DRY_RUN=false`, `KIS_ENABLE_ORDERS=true`, `KIS_ENV=demo`를 모두 명시해야 합니다. 실전 주문은 `KIS_ENV=real`과 함께 `KIS_DRY_RUN=false`, `KIS_ENABLE_ORDERS=true`를 모두 명시해야 합니다. Lambda는 매도 주문을 먼저 제출하고 체결을 최대 90초 확인한 뒤, 잔고·가격·주문가능 현금을 다시 조회해 매수 수량을 계산합니다. 매도 체결을 확인하지 못하거나 잔고상 추가 매도가 필요하면 매수하지 않습니다. 주문 실행 중 Lambda가 실패하거나 매도 확인이 안 된 상태는 DynamoDB에 unresolved 상태로 남으며, KIS 주문/잔고를 수동 확인하기 전까지 다음 interval 처리를 거부합니다. 이때 재실행하기 전에 체결 여부를 반드시 확인하세요. 확인 후 해당 구간을 완료한 것으로 처리하려면 DynamoDB `state` JSON 문자열의 `expected_interval_index`를 `pending_expected_interval_index` 값으로 바꾸고 `execution_status`를 `submitted`로 바꾼 뒤 `pending_expected_interval_index`를 제거하세요. Lambda timeout은 sell 체결확인 대기(최대 90초)보다 길게 설정해야 합니다.
 
 Lambda 이미지 빌드에는 두 프로젝트가 같은 워크스페이스에 있어야 합니다. 이미지에 포함된 `trained_models.json`은 사전 학습 모델이며, 현재 계좌의 티커와 맞는 모델이 없더라도 handler는 중단하지 않고 해당 티커를 실행 중 학습합니다. 소스의 `garch_kalman_rebanalcer/trained_models.json`은 샘플 모델이고, 월간 workflow가 생성하는 루트 `trained_models.json`을 이미지에 포함하는 것을 권장합니다.
 
@@ -41,7 +41,18 @@ docker build --platform linux/amd64 `
 
 이미지를 ECR에 올려 Lambda 컨테이너 이미지로 배포하고, Lambda 환경변수에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT`, `KIS_ENV`, `DYNAMODB_TABLE_NAME`, `KIS_DRY_RUN`, `KIS_ENABLE_ORDERS`를 설정합니다. 처음에는 `KIS_ENV=demo`, `KIS_DRY_RUN=true`, `KIS_ENABLE_ORDERS=false`로 계획을 검증하세요. DynamoDB 테이블은 문자열 파티션 키 `portfolio_id`로 생성하고, Lambda 실행 역할에 해당 테이블의 `dynamodb:GetItem` 및 `dynamodb:PutItem` 권한을 부여하세요. 상태 항목의 `portfolio_id`는 계좌번호의 SHA-256 해시이며, 토큰 항목은 `kis-token:<환경·앱 키 해시>` 형식입니다. 토큰도 bearer 자격증명이므로 테이블 접근 권한을 Lambda 역할 등 필요한 주체로 제한하세요. 계좌 보유 종목에 맞는 이미지 모델이 있으면 그 모델을 사용하고, 빠진 종목만 Yahoo Finance 최근 700일 데이터로 즉시 학습합니다. 새 모델 캐시는 Lambda의 `/tmp`에 임시 보관되고, 처리 완료된 모델 상태는 DynamoDB에 저장됩니다. fallback 학습이 가능하도록 Lambda에 인터넷 egress를 제공하고, sell 체결확인(최대 90초)과 누락 종목 학습을 고려해 Lambda timeout을 최대 900초로 설정하세요. 선택 환경변수 `YAHOO_TICKER_SUFFIX`는 `.KS` (기본값) 또는 `.KQ`로 설정합니다.
 
-호출 이벤트는 완료된 구간의 관측치를 전달해야 합니다. `interval_index`는 0~3이고, 각 종목에 대한 `realized_returns`와 `realized_variances`를 포함합니다. 마지막 구간(index 3)에는 `realized_daily_returns`도 필요합니다.
+EventBridge Scheduler는 같은 Lambda 함수를 직접 호출할 수 있습니다. 이벤트에 `interval_index`와 관측값을 넣지 않으면 Lambda가 DynamoDB에서 다음 구간 번호를 확인하고 KIS API에서 데이터를 가져옵니다. AWS Scheduler에는 `Asia/Seoul` 시간대로 다음 4개 일정을 만들고 각 일정의 입력은 `{}`로 설정합니다. KIS 데이터 준비 지연을 고려해 각 구간 경계 이후 약 5분 뒤에 실행합니다. 기존 DynamoDB 상태에 `session_date`가 없는 첫 배포 호출은 해당 날짜의 구간 0부터 다시 시작합니다.
+
+| 구간 | Scheduler 실행 시각 (KST) |
+|---|---:|
+| 0 | 10:43 |
+| 1 | 12:20 |
+| 2 | 13:58 |
+| 3 | 15:35 |
+
+평일에만 실행하고 재시도 횟수/최대 이벤트 수명을 짧게 설정하세요. KIS 분봉 API는 당일 데이터만 제공하므로, 실패한 호출이 다음 거래일에 재시도되어 이전 날짜의 구간으로 처리되지 않게 해야 합니다. Scheduler 실행 역할에는 대상 Lambda의 `lambda:InvokeFunction` 권한이 필요합니다. Lambda 실행 역할에는 기존 DynamoDB `GetItem`/`PutItem` 권한이 필요하며, Lambda를 VPC 안에 배포했다면 NAT 등을 통한 인터넷 egress도 설정해야 합니다. 주문은 먼저 `KIS_DRY_RUN=true`, `KIS_ENABLE_ORDERS=false`로 검증하세요.
+
+수동 테스트 또는 외부에서 계산한 관측값을 넣고 싶으면 이벤트에 `interval_index`, 각 종목의 `realized_returns`, `realized_variances`를 전달할 수 있습니다. 마지막 구간(index 3)에는 `realized_daily_returns`도 필요합니다.
 
 ```json
 {

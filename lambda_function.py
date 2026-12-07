@@ -8,11 +8,14 @@ import sys
 import tempfile
 import time
 import uuid
+from datetime import date, datetime
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from config import REBALANCE_THRESHOLD
 from kis_client import KISClient
 from main import BUY_CASH_BUFFER, calculate_orders, wait_for_full_sells
+from market_observations import build_realized_observations
 
 _LOGGER = logging.getLogger(__name__)
 _DEPLOYED_GARCH_DIR = Path(__file__).with_name("garch")
@@ -20,6 +23,8 @@ _PACKAGED_GARCH_SOURCE_DIR = Path(__file__).with_name("garch_kalman_rebanalcer")
 _LOCAL_GARCH_DIR = Path(__file__).parents[1] / "garch_kalman_rebanalcer"
 _TOKEN_CACHE_WAIT_SECONDS = 180
 _TOKEN_CACHE_LOCK_SECONDS = 180
+_KOREA_TIMEZONE = ZoneInfo("Asia/Seoul")
+_INTERVAL_COUNT = 4
 
 
 def _ensure_garch_runtime_path():
@@ -255,16 +260,76 @@ def _number(value, label):
     return number
 
 
-def _validate_observations(event, tickers):
-    interval_index = event.get("interval_index")
+def _session_date(event):
+    value = event.get("session_date")
+    if value is None:
+        return datetime.now(_KOREA_TIMEZONE).date().isoformat()
+    if not isinstance(value, str):
+        raise ValueError("session_date must be an ISO date in Asia/Seoul")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("session_date must be an ISO date in Asia/Seoul") from exc
+    if parsed.isoformat() != value:
+        raise ValueError("session_date must be an ISO date in Asia/Seoul")
+    return value
+
+
+def _expected_interval_for_session(persisted_state, session_date):
+    if persisted_state is None:
+        return 0, True
+
+    saved_session_date = persisted_state.get("session_date")
+    if saved_session_date is None:
+        return 0, True
+    try:
+        saved_date = date.fromisoformat(saved_session_date)
+        requested_date = date.fromisoformat(session_date)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            "DynamoDB portfolio state has an invalid session_date"
+        ) from exc
+
+    if saved_date > requested_date:
+        raise ValueError(
+            f"Cannot process session_date {session_date} before saved session "
+            f"{saved_session_date}"
+        )
+    if saved_date < requested_date:
+        return 0, True
+    if persisted_state.get("session_complete") is True:
+        raise ValueError(f"All intervals have already been processed for {session_date}")
+
+    expected = persisted_state.get("expected_interval_index")
+    if (
+        isinstance(expected, bool)
+        or not isinstance(expected, int)
+        or expected not in range(_INTERVAL_COUNT)
+    ):
+        raise RuntimeError(
+            "DynamoDB portfolio state has an invalid expected_interval_index"
+        )
+    return expected, False
+
+
+def _validate_observations(event, tickers, default_interval_index=None):
+    interval_index = event.get("interval_index", default_interval_index)
+    if isinstance(interval_index, str):
+        try:
+            interval_index = int(interval_index.strip())
+        except ValueError:
+            pass
     if (
         isinstance(interval_index, bool)
         or not isinstance(interval_index, int)
-        or interval_index not in range(4)
+        or interval_index not in range(_INTERVAL_COUNT)
     ):
-        raise ValueError("interval_index must be an integer from 0 to 3")
+        raise ValueError(
+            "interval_index must be an integer from 0 to 3; "
+            f"got {event.get('interval_index')!r}"
+        )
 
-    observations = {}
+    observations = {"interval_index": interval_index}
     for field in ("realized_returns", "realized_variances"):
         values = event.get(field)
         if not isinstance(values, dict):
@@ -292,7 +357,6 @@ def _validate_observations(event, tickers):
             for ticker in tickers
         }
 
-    observations["interval_index"] = interval_index
     return observations
 
 
@@ -485,32 +549,51 @@ def lambda_handler(event, context):
     positions = client.account_snapshot()
     if not positions:
         raise RuntimeError("No current holdings; cannot derive starting weights")
-    observations = _validate_observations(event, positions)
-
     portfolio_id = _portfolio_id(client.account)
     state_version, persisted_state = _load_portfolio_state(
         state_table,
         portfolio_id,
     )
-    interval_index = observations["interval_index"]
-    if persisted_state is None and interval_index != 0:
-        raise ValueError("The first persisted interval must have interval_index 0")
-    if persisted_state is not None:
-        expected_interval = persisted_state.get("expected_interval_index")
-        if interval_index != expected_interval:
-            raise ValueError(
-                f"Expected interval_index {expected_interval}, got {interval_index}"
-            )
-        if persisted_state.get("execution_status") in {
-            "submitting",
-            "sell_fill_unconfirmed",
-            "sell_rebalance_pending",
-        }:
-            raise RuntimeError(
-                "Previous live order status is unresolved; reconcile KIS orders "
-                "before processing another interval"
-            )
+    session_date = _session_date(event)
+    expected_interval, new_session = _expected_interval_for_session(
+        persisted_state,
+        session_date,
+    )
+    if persisted_state is not None and persisted_state.get("execution_status") in {
+        "submitting",
+        "sell_fill_unconfirmed",
+        "sell_rebalance_pending",
+    }:
+        raise RuntimeError(
+            "Previous live order status is unresolved; reconcile KIS orders "
+            "before processing another interval"
+        )
 
+    observation_event = event
+    if (
+        "realized_returns" not in event
+        and "realized_variances" not in event
+    ):
+        observation_event = {
+            **event,
+            **build_realized_observations(
+                client,
+                positions,
+                expected_interval,
+                session_date,
+            ),
+        }
+    observations = _validate_observations(
+        observation_event,
+        positions,
+        default_interval_index=expected_interval,
+    )
+    interval_index = observations["interval_index"]
+    if interval_index != expected_interval:
+        raise ValueError(
+            f"Expected interval_index {expected_interval} for session "
+            f"{session_date}, got {interval_index}"
+        )
     models_path = Path(
         os.getenv(
             "GARCH_MODEL_PATH",
@@ -568,7 +651,7 @@ def lambda_handler(event, context):
     )
     forecasts = (
         persisted_state["next_interval_forecasts"]
-        if persisted_state is not None
+        if persisted_state is not None and not new_session
         else allocator.start_interval(interval_index)
     )
     forecasts = {
@@ -605,26 +688,44 @@ def lambda_handler(event, context):
         client.open_orders(),
         orderable_cash,
     )
+    next_interval_index = (interval_index + 1) % _INTERVAL_COUNT
     next_state = {
-        "expected_interval_index": (interval_index + 1) % 4,
+        "session_date": session_date,
+        "expected_interval_index": next_interval_index,
+        "session_complete": interval_index == _INTERVAL_COUNT - 1,
         "models_json": _serialize_models(models, save_trained_models),
         "next_interval_forecasts": allocation["next_interval_forecasts"],
         "ewma_risk": allocator.ewma_risk,
         "execution_status": "submitting" if not dry_run else "dry_run",
     }
-    _save_portfolio_state(state_table, portfolio_id, state_version, next_state)
 
     submitted_orders = []
     order_status = "dry_run"
-    if not dry_run:
+    if dry_run:
+        _save_portfolio_state(state_table, portfolio_id, state_version, next_state)
+    else:
+        pending_state = {
+            **next_state,
+            "expected_interval_index": interval_index,
+            "session_complete": False,
+            "pending_expected_interval_index": next_interval_index,
+        }
+        _save_portfolio_state(state_table, portfolio_id, state_version, pending_state)
         submitted_orders, order_status, plan = _submit_rebalance_orders(
             client,
             positions,
             target_weights,
             plan,
         )
-        next_state["execution_status"] = order_status
-        next_state["submitted_orders"] = submitted_orders
+        if order_status == "submitted":
+            next_state["execution_status"] = order_status
+            next_state["submitted_orders"] = submitted_orders
+        else:
+            next_state = {
+                **pending_state,
+                "execution_status": order_status,
+                "submitted_orders": submitted_orders,
+            }
         _save_portfolio_state(
             state_table,
             portfolio_id,

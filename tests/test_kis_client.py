@@ -302,6 +302,85 @@ class TestKISClientOrderableCash(unittest.TestCase):
             client.orderable_cash("379810", 0)
 
 
+class TestKISClientMarketCharts(unittest.TestCase):
+    def test_reads_and_paginates_intraday_chart_rows(self):
+        client = object.__new__(KISClient)
+        calls = []
+        responses = [
+            {
+                "output2": [
+                    {"stck_cntg_hour": "090200", "stck_prpr": "102"},
+                    {"stck_cntg_hour": "090100", "stck_prpr": "101"},
+                ]
+            },
+            {"output2": [{"stck_cntg_hour": "090000", "stck_prpr": "100"}]},
+        ]
+
+        def fake_request(method, path, **kwargs):
+            calls.append((method, path, kwargs))
+            return responses.pop(0)
+
+        client._request = fake_request
+        bars = client.intraday_bars("005930", "090000", "090200")
+
+        self.assertEqual(
+            bars,
+            [
+                {"time": "090000", "close": 100.0},
+                {"time": "090100", "close": 101.0},
+                {"time": "090200", "close": 102.0},
+            ],
+        )
+        self.assertEqual(calls[0][1], "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice")
+        self.assertEqual(calls[0][2]["tr_id"], "FHKST03010200")
+        self.assertEqual(calls[1][2]["params"]["FID_INPUT_HOUR_1"], "090000")
+
+    def test_includes_the_last_bar_before_requested_window(self):
+        client = object.__new__(KISClient)
+        client._request = lambda *args, **kwargs: {
+            "output2": [
+                {"stck_cntg_hour": "103800", "stck_prpr": "103"},
+                {"stck_cntg_hour": "103700", "stck_prpr": "102"},
+                {"stck_cntg_hour": "103600", "stck_prpr": "101"},
+                {"stck_cntg_hour": "103500", "stck_prpr": "100"},
+            ]
+        }
+
+        bars = client.intraday_bars("005930", "103600", "103800")
+
+        self.assertEqual(
+            [bar["time"] for bar in bars],
+            ["103500", "103600", "103700", "103800"],
+        )
+
+    def test_reads_daily_closes_from_adjusted_daily_chart(self):
+        client = object.__new__(KISClient)
+        captured = {}
+
+        def fake_request(method, path, **kwargs):
+            captured.update(path=path, kwargs=kwargs)
+            return {
+                "output2": [
+                    {"stck_bsop_date": "20261207", "stck_clpr": "110"},
+                    {"stck_bsop_date": "20261204", "stck_clpr": "100"},
+                ]
+            }
+
+        client._request = fake_request
+        closes = client.daily_closes("005930", "20261201", "20261207")
+
+        self.assertEqual(closes, {"20261207": 110.0, "20261204": 100.0})
+        self.assertEqual(
+            captured["path"],
+            "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
+        )
+        self.assertEqual(captured["kwargs"]["tr_id"], "FHKST03010100")
+        self.assertEqual(
+            captured["kwargs"]["params"]["FID_ORG_ADJ_PRC"],
+            "0",
+        )
+
+
 class TestKISClientBalancePagination(unittest.TestCase):
     def test_reads_all_balance_pages_using_official_cursor_fields(self):
         client = object.__new__(KISClient)
