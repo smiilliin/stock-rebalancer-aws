@@ -456,8 +456,9 @@ class TestLambdaOrderPlan(unittest.TestCase):
         )
         json.dumps(result)
         log_records = [
-            json.loads(call.args[1]) for call in log_info.call_args_list
-            if len(call.args) > 1 and call.args[0] == "%s"
+            call.kwargs["extra"]
+            for call in log_info.call_args_list
+            if call.args == ("rebalance event",)
         ]
         log_events = {record["event"] for record in log_records}
         self.assertTrue(

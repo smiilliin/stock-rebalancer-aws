@@ -288,10 +288,7 @@ def _log_rebalance_event(event_name, context, **fields):
         "request_id": getattr(context, "aws_request_id", None),
         **fields,
     }
-    _LOGGER.info(
-        "%s",
-        json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False),
-    )
+    _LOGGER.info("rebalance event", extra=record)
 
 
 def _session_date(event):

@@ -1,6 +1,7 @@
 name: Train GARCH models and release Lambda image
 
 on:
+  push:
   workflow_dispatch:
     inputs:
       training_tickers:
