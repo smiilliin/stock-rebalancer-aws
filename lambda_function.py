@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import sys
 import tempfile
@@ -25,6 +26,27 @@ _TOKEN_CACHE_WAIT_SECONDS = 180
 _TOKEN_CACHE_LOCK_SECONDS = 180
 _KOREA_TIMEZONE = ZoneInfo("Asia/Seoul")
 _INTERVAL_COUNT = 4
+
+
+@contextmanager
+def _log_stage(name):
+    started_at = time.monotonic()
+    _LOGGER.info("stage=%s status=start", name)
+    try:
+        yield
+    except Exception:
+        _LOGGER.exception(
+            "stage=%s status=error duration_ms=%.0f",
+            name,
+            (time.monotonic() - started_at) * 1000,
+        )
+        raise
+    else:
+        _LOGGER.info(
+            "stage=%s status=done duration_ms=%.0f",
+            name,
+            (time.monotonic() - started_at) * 1000,
+        )
 
 
 def _ensure_garch_runtime_path():
@@ -534,216 +556,253 @@ def _submit_rebalance_orders(client, positions, target_weights, plan):
 
 
 def lambda_handler(event, context):
-    if not isinstance(event, dict):
-        raise ValueError("Lambda event must be an object")
+    invocation_started_at = time.monotonic()
+    _LOGGER.info("invocation status=start")
+    try:
+        if not isinstance(event, dict):
+            raise ValueError("Lambda event must be an object")
 
-    dry_run = _environment_flag("KIS_DRY_RUN", "true")
-    enable_orders = _environment_flag("KIS_ENABLE_ORDERS", "false")
-    if not dry_run and not enable_orders:
-        raise RuntimeError(
-            "Live orders disabled. Set KIS_ENABLE_ORDERS=true to enable."
-        )
+        dry_run = _environment_flag("KIS_DRY_RUN", "true")
+        enable_orders = _environment_flag("KIS_ENABLE_ORDERS", "false")
+        if not dry_run and not enable_orders:
+            raise RuntimeError(
+                "Live orders disabled. Set KIS_ENABLE_ORDERS=true to enable."
+            )
 
-    state_table = _get_state_table()
-    client = KISClient(token_cache=DynamoDBTokenCache(state_table))
-    positions = client.account_snapshot()
-    if not positions:
-        raise RuntimeError("No current holdings; cannot derive starting weights")
-    portfolio_id = _portfolio_id(client.account)
-    state_version, persisted_state = _load_portfolio_state(
-        state_table,
-        portfolio_id,
-    )
-    session_date = _session_date(event)
-    expected_interval, new_session = _expected_interval_for_session(
-        persisted_state,
-        session_date,
-    )
-    if persisted_state is not None and persisted_state.get("execution_status") in {
-        "submitting",
-        "sell_fill_unconfirmed",
-        "sell_rebalance_pending",
-    }:
-        raise RuntimeError(
-            "Previous live order status is unresolved; reconcile KIS orders "
-            "before processing another interval"
-        )
+        with _log_stage("initialize_clients"):
+            state_table = _get_state_table()
+            client = KISClient(token_cache=DynamoDBTokenCache(state_table))
 
-    observation_event = event
-    if (
-        "realized_returns" not in event
-        and "realized_variances" not in event
-    ):
-        observation_event = {
-            **event,
-            **build_realized_observations(
-                client,
-                positions,
-                expected_interval,
+        with _log_stage("account_snapshot"):
+            positions = client.account_snapshot()
+        if not positions:
+            raise RuntimeError("No current holdings; cannot derive starting weights")
+        portfolio_id = _portfolio_id(client.account)
+        with _log_stage("load_portfolio_state"):
+            state_version, persisted_state = _load_portfolio_state(
+                state_table,
+                portfolio_id,
+            )
+            session_date = _session_date(event)
+            expected_interval, new_session = _expected_interval_for_session(
+                persisted_state,
                 session_date,
-            ),
-        }
-    observations = _validate_observations(
-        observation_event,
-        positions,
-        default_interval_index=expected_interval,
-    )
-    interval_index = observations["interval_index"]
-    if interval_index != expected_interval:
-        raise ValueError(
-            f"Expected interval_index {expected_interval} for session "
-            f"{session_date}, got {interval_index}"
-        )
-    models_path = Path(
-        os.getenv(
-            "GARCH_MODEL_PATH",
-            str(Path(__file__).with_name("trained_models.json")),
-        )
-    )
-    (
-        load_trained_models,
-        save_trained_models,
-        PortfolioRiskAllocator,
-        PortfolioRiskConfig,
-    ) = _load_garch_runtime()
-    cache_path = os.getenv(
-        "GARCH_MODEL_CACHE_PATH",
-        str(Path(tempfile.gettempdir()) / "trained_models.json"),
-    )
-    models = load_or_train_models_for_holdings(
-        positions,
-        models_path,
-        cache_path,
-        model_loader=load_trained_models,
-        training_runtime_loader=_load_garch_training_runtime,
-        yahoo_suffix=os.getenv("YAHOO_TICKER_SUFFIX", ".KS"),
-    )
-    if persisted_state is not None:
-        persisted_models = _deserialize_models(
-            persisted_state["models_json"],
-            load_trained_models,
-        )
-        models.update(persisted_models)
+            )
+        if persisted_state is not None and persisted_state.get("execution_status") in {
+            "submitting",
+            "sell_fill_unconfirmed",
+            "sell_rebalance_pending",
+        }:
+            raise RuntimeError(
+                "Previous live order status is unresolved; reconcile KIS orders "
+                "before processing another interval"
+            )
 
-    market_values = {
-        ticker: _number(position.get("market_value", 0), f"{ticker}.market_value")
-        for ticker, position in positions.items()
-    }
-    if any(value < 0 for value in market_values.values()):
-        raise RuntimeError("Negative holding value; aborting")
-    invested_assets = sum(market_values.values())
-    if invested_assets <= 0:
-        raise RuntimeError("No invested assets to allocate")
+        observation_event = event
+        with _log_stage("fetch_and_validate_observations"):
+            if (
+                "realized_returns" not in event
+                and "realized_variances" not in event
+            ):
+                observation_event = {
+                    **event,
+                    **build_realized_observations(
+                        client,
+                        positions,
+                        expected_interval,
+                        session_date,
+                    ),
+                }
+            observations = _validate_observations(
+                observation_event,
+                positions,
+                default_interval_index=expected_interval,
+            )
+            interval_index = observations["interval_index"]
+            if interval_index != expected_interval:
+                raise ValueError(
+                    f"Expected interval_index {expected_interval} for session "
+                    f"{session_date}, got {interval_index}"
+                )
 
-    current_weights = {
-        ticker: market_values[ticker] / invested_assets for ticker in positions
-    }
+        with _log_stage("load_or_train_models"):
+            models_path = Path(
+                os.getenv(
+                    "GARCH_MODEL_PATH",
+                    str(Path(__file__).with_name("trained_models.json")),
+                )
+            )
+            (
+                load_trained_models,
+                save_trained_models,
+                PortfolioRiskAllocator,
+                PortfolioRiskConfig,
+            ) = _load_garch_runtime()
+            cache_path = os.getenv(
+                "GARCH_MODEL_CACHE_PATH",
+                str(Path(tempfile.gettempdir()) / "trained_models.json"),
+            )
+            models = load_or_train_models_for_holdings(
+                positions,
+                models_path,
+                cache_path,
+                model_loader=load_trained_models,
+                training_runtime_loader=_load_garch_training_runtime,
+                yahoo_suffix=os.getenv("YAHOO_TICKER_SUFFIX", ".KS"),
+            )
+        with _log_stage("restore_persisted_models"):
+            if persisted_state is not None:
+                persisted_models = _deserialize_models(
+                    persisted_state["models_json"],
+                    load_trained_models,
+                )
+                models.update(persisted_models)
 
-    allocator = PortfolioRiskAllocator(
-        models,
-        current_weights,
-        PortfolioRiskConfig(rebalance_band=REBALANCE_THRESHOLD),
-    )
-    allocator.ewma_risk.update(
-        persisted_state.get("ewma_risk", {})
-        if persisted_state is not None
-        else {}
-    )
-    forecasts = (
-        persisted_state["next_interval_forecasts"]
-        if persisted_state is not None and not new_session
-        else allocator.start_interval(interval_index)
-    )
-    forecasts = {
-        ticker: forecasts[ticker]
-        if ticker in forecasts
-        else models[ticker].forecast_interval(interval_index)
-        for ticker in positions
-    }
-    allocation = allocator.finish_interval(
-        prior_forecasts=forecasts,
-        realized_returns=observations["realized_returns"],
-        realized_variances=observations["realized_variances"],
-        completed_interval_index=observations["interval_index"],
-        realized_daily_returns=observations.get("realized_daily_returns"),
-    )
-    target_weights = allocator.apply_rebalance_band(
-        current_weights,
-        allocation["target_weights"],
-    )
-    target_weights = {
-        ticker: float(weight) for ticker, weight in target_weights.items()
-    }
-
-    prices = {ticker: client.latest_price(ticker) for ticker in positions}
-    reference_ticker = next(iter(positions))
-    orderable_cash = client.orderable_cash(
-        reference_ticker,
-        prices[reference_ticker],
-    )
-    plan = build_order_plan(
-        positions,
-        target_weights,
-        prices,
-        client.open_orders(),
-        orderable_cash,
-    )
-    next_interval_index = (interval_index + 1) % _INTERVAL_COUNT
-    next_state = {
-        "session_date": session_date,
-        "expected_interval_index": next_interval_index,
-        "session_complete": interval_index == _INTERVAL_COUNT - 1,
-        "models_json": _serialize_models(models, save_trained_models),
-        "next_interval_forecasts": allocation["next_interval_forecasts"],
-        "ewma_risk": allocator.ewma_risk,
-        "execution_status": "submitting" if not dry_run else "dry_run",
-    }
-
-    submitted_orders = []
-    order_status = "dry_run"
-    if dry_run:
-        _save_portfolio_state(state_table, portfolio_id, state_version, next_state)
-    else:
-        pending_state = {
-            **next_state,
-            "expected_interval_index": interval_index,
-            "session_complete": False,
-            "pending_expected_interval_index": next_interval_index,
-        }
-        _save_portfolio_state(state_table, portfolio_id, state_version, pending_state)
-        submitted_orders, order_status, plan = _submit_rebalance_orders(
-            client,
-            positions,
-            target_weights,
-            plan,
-        )
-        if order_status == "submitted":
-            next_state["execution_status"] = order_status
-            next_state["submitted_orders"] = submitted_orders
-        else:
-            next_state = {
-                **pending_state,
-                "execution_status": order_status,
-                "submitted_orders": submitted_orders,
+        with _log_stage("calculate_allocation"):
+            market_values = {
+                ticker: _number(
+                    position.get("market_value", 0),
+                    f"{ticker}.market_value",
+                )
+                for ticker, position in positions.items()
             }
-        _save_portfolio_state(
-            state_table,
-            portfolio_id,
-            state_version + 1,
-            next_state,
-        )
+            if any(value < 0 for value in market_values.values()):
+                raise RuntimeError("Negative holding value; aborting")
+            invested_assets = sum(market_values.values())
+            if invested_assets <= 0:
+                raise RuntimeError("No invested assets to allocate")
 
-    return {
-        "dry_run": dry_run,
-        "model_state_persisted": True,
-        "interval_index": interval_index,
-        "order_status": order_status,
-        "invested_assets": plan["invested_assets"],
-        "orderable_cash": plan["orderable_cash"],
-        "buy_budget": plan["buy_budget"],
-        "current_weights": current_weights,
-        "target_weights": target_weights,
-        "orders": plan["orders"],
-        "submitted_orders": submitted_orders,
-        "risk_signals": allocation["risk_signals"],
-    }
+            current_weights = {
+                ticker: market_values[ticker] / invested_assets
+                for ticker in positions
+            }
+
+            allocator = PortfolioRiskAllocator(
+                models,
+                current_weights,
+                PortfolioRiskConfig(rebalance_band=REBALANCE_THRESHOLD),
+            )
+            allocator.ewma_risk.update(
+                persisted_state.get("ewma_risk", {})
+                if persisted_state is not None
+                else {}
+            )
+            forecasts = (
+                persisted_state["next_interval_forecasts"]
+                if persisted_state is not None and not new_session
+                else allocator.start_interval(interval_index)
+            )
+            forecasts = {
+                ticker: forecasts[ticker]
+                if ticker in forecasts
+                else models[ticker].forecast_interval(interval_index)
+                for ticker in positions
+            }
+            allocation = allocator.finish_interval(
+                prior_forecasts=forecasts,
+                realized_returns=observations["realized_returns"],
+                realized_variances=observations["realized_variances"],
+                completed_interval_index=observations["interval_index"],
+                realized_daily_returns=observations.get("realized_daily_returns"),
+            )
+            target_weights = allocator.apply_rebalance_band(
+                current_weights,
+                allocation["target_weights"],
+            )
+            target_weights = {
+                ticker: float(weight) for ticker, weight in target_weights.items()
+            }
+
+        with _log_stage("fetch_quotes_and_build_order_plan"):
+            prices = {
+                ticker: client.latest_price(ticker) for ticker in positions
+            }
+            reference_ticker = next(iter(positions))
+            orderable_cash = client.orderable_cash(
+                reference_ticker,
+                prices[reference_ticker],
+            )
+            plan = build_order_plan(
+                positions,
+                target_weights,
+                prices,
+                client.open_orders(),
+                orderable_cash,
+            )
+        next_interval_index = (interval_index + 1) % _INTERVAL_COUNT
+        with _log_stage("serialize_next_state"):
+            next_state = {
+                "session_date": session_date,
+                "expected_interval_index": next_interval_index,
+                "session_complete": interval_index == _INTERVAL_COUNT - 1,
+                "models_json": _serialize_models(models, save_trained_models),
+                "next_interval_forecasts": allocation["next_interval_forecasts"],
+                "ewma_risk": allocator.ewma_risk,
+                "execution_status": "submitting" if not dry_run else "dry_run",
+            }
+
+        submitted_orders = []
+        order_status = "dry_run"
+        with _log_stage("persist_state_and_submit_orders"):
+            if dry_run:
+                _save_portfolio_state(
+                    state_table,
+                    portfolio_id,
+                    state_version,
+                    next_state,
+                )
+            else:
+                pending_state = {
+                    **next_state,
+                    "expected_interval_index": interval_index,
+                    "session_complete": False,
+                    "pending_expected_interval_index": next_interval_index,
+                }
+                _save_portfolio_state(
+                    state_table,
+                    portfolio_id,
+                    state_version,
+                    pending_state,
+                )
+                submitted_orders, order_status, plan = _submit_rebalance_orders(
+                    client,
+                    positions,
+                    target_weights,
+                    plan,
+                )
+                if order_status == "submitted":
+                    next_state["execution_status"] = order_status
+                    next_state["submitted_orders"] = submitted_orders
+                else:
+                    next_state = {
+                        **pending_state,
+                        "execution_status": order_status,
+                        "submitted_orders": submitted_orders,
+                    }
+                _save_portfolio_state(
+                    state_table,
+                    portfolio_id,
+                    state_version + 1,
+                    next_state,
+                )
+
+        result = {
+            "dry_run": dry_run,
+            "model_state_persisted": True,
+            "interval_index": interval_index,
+            "order_status": order_status,
+            "invested_assets": plan["invested_assets"],
+            "orderable_cash": plan["orderable_cash"],
+            "buy_budget": plan["buy_budget"],
+            "current_weights": current_weights,
+            "target_weights": target_weights,
+            "orders": plan["orders"],
+            "submitted_orders": submitted_orders,
+            "risk_signals": allocation["risk_signals"],
+        }
+        return result
+    finally:
+        _LOGGER.info(
+            "invocation status=exit duration_ms=%.0f",
+            (time.monotonic() - invocation_started_at) * 1000,
+        )

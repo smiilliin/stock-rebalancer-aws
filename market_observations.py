@@ -1,8 +1,11 @@
 import math
-from datetime import date, datetime, time, timedelta
+import logging
+import time
+from datetime import date, datetime, time as datetime_time, timedelta
 from zoneinfo import ZoneInfo
 
 
+_LOGGER = logging.getLogger(__name__)
 _KOREA_TIMEZONE = ZoneInfo("Asia/Seoul")
 _SESSION_OPEN_MINUTE = 9 * 60
 _SESSION_CLOSE_MINUTE = 15 * 60 + 30
@@ -76,7 +79,7 @@ def build_realized_observations(
     interval_end = _SESSION_OPEN_MINUTE + (interval_index + 1) * interval_length
     interval_end_at = datetime.combine(
         session_day,
-        time.min,
+        datetime_time.min,
         tzinfo=_KOREA_TIMEZONE,
     ) + timedelta(minutes=interval_end + _DATA_DELAY_MINUTES)
     if now < interval_end_at:
@@ -98,6 +101,12 @@ def build_realized_observations(
         observations["realized_daily_returns"] = {}
 
     for ticker in tickers:
+        ticker_started_at = time.monotonic()
+        _LOGGER.info(
+            "market_observations status=start ticker=%s interval=%d",
+            ticker,
+            interval_index,
+        )
         bars = client.intraday_bars(
             ticker,
             _time_code(start_minute),
@@ -158,5 +167,12 @@ def build_realized_observations(
             observations["realized_daily_returns"][ticker] = (
                 today_close / previous_daily_close - 1.0
             )
+        _LOGGER.info(
+            "market_observations status=done ticker=%s interval=%d "
+            "duration_ms=%.0f",
+            ticker,
+            interval_index,
+            (time.monotonic() - ticker_started_at) * 1000,
+        )
 
     return observations

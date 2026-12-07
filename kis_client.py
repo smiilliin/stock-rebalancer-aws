@@ -2,15 +2,17 @@
 
 import hashlib
 import json
+import logging
 import math
 import os
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 MAX_BALANCE_PAGES = 10
 MAX_INTRADAY_CHART_PAGES = 8
+_LOGGER = logging.getLogger(__name__)
 
 
 class KISClient:
@@ -96,6 +98,13 @@ class KISClient:
             if wait > 0:
                 time.sleep(wait)
             self._last_request_at = time.monotonic()
+            request_started_at = time.monotonic()
+            _LOGGER.info(
+                "kis_request status=start method=%s path=%s attempt=%d",
+                method,
+                urlsplit(url).path,
+                attempt + 1,
+            )
             request = Request(url, data=payload, headers=headers, method=method)
             try:
                 with urlopen(request, timeout=20) as response:
@@ -107,6 +116,12 @@ class KISClient:
                         data = json.loads(raw)
                     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                         if attempt < 5:
+                            _LOGGER.warning(
+                                "kis_request status=retry reason=invalid_json "
+                                "path=%s attempt=%d",
+                                urlsplit(url).path,
+                                attempt + 1,
+                            )
                             time.sleep(2**attempt)
                             continue
                         raise RuntimeError(
@@ -118,6 +133,13 @@ class KISClient:
                 except (ValueError, OSError):
                     error_data = {}
                 if error_data.get("msg_cd") == "EGW00201" and attempt < 5:
+                    _LOGGER.warning(
+                        "kis_request status=retry reason=rate_limited "
+                        "http_status=%d path=%s attempt=%d",
+                        exc.code,
+                        urlsplit(url).path,
+                        attempt + 1,
+                    )
                     time.sleep(2**attempt)
                     continue
                 code = error_data.get("msg_cd", "")
@@ -129,20 +151,44 @@ class KISClient:
             except (URLError, TimeoutError) as exc:
                 raise RuntimeError(f"KIS API request failed: {exc}") from exc
             if not validate_rt_cd:
+                _LOGGER.info(
+                    "kis_request status=done method=%s path=%s attempt=%d "
+                    "duration_ms=%.0f",
+                    method,
+                    urlsplit(url).path,
+                    attempt + 1,
+                    (time.monotonic() - request_started_at) * 1000,
+                )
                 return (data, response_tr_cont) if return_tr_cont else data
             if data.get("rt_cd") != "0":
                 if data.get("msg_cd") == "EGW00201" and attempt < 5:
+                    _LOGGER.warning(
+                        "kis_request status=retry reason=rate_limited "
+                        "path=%s attempt=%d",
+                        urlsplit(url).path,
+                        attempt + 1,
+                    )
                     time.sleep(2**attempt)
                     continue
                 raise RuntimeError(
                     f"KIS API error {data.get('msg_cd')}: {data.get('msg1')}"
                 )
+            _LOGGER.info(
+                "kis_request status=done method=%s path=%s attempt=%d "
+                "duration_ms=%.0f",
+                method,
+                urlsplit(url).path,
+                attempt + 1,
+                (time.monotonic() - request_started_at) * 1000,
+            )
             return (data, response_tr_cont) if return_tr_cont else data
         raise RuntimeError("KIS API request failed after rate-limit retries")
 
     def _access_token(self):
         if self._token and time.time() < self._token_expiry:
             return self._token
+        token_started_at = time.monotonic()
+        _LOGGER.info("kis_token status=refresh_start")
         if self._token_cache is None:
             self._token, self._token_expiry = self._request_access_token()
         else:
@@ -150,6 +196,10 @@ class KISClient:
                 self._token_cache_key,
                 self._request_access_token,
             )
+        _LOGGER.info(
+            "kis_token status=ready duration_ms=%.0f",
+            (time.monotonic() - token_started_at) * 1000,
+        )
         return self._token
 
     def _request_access_token(self):
