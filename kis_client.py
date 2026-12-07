@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import time
 from urllib.error import HTTPError, URLError
@@ -9,6 +10,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 MAX_BALANCE_PAGES = 10
+MAX_INTRADAY_CHART_PAGES = 8
 
 
 class KISClient:
@@ -210,6 +212,153 @@ class KISClient:
         if price <= 0:
             raise RuntimeError(f"KIS returned an invalid price for {symbol}")
         return price
+
+    def intraday_bars(self, symbol, start_time, end_time):
+        for label, value in (("start_time", start_time), ("end_time", end_time)):
+            if (
+                not isinstance(value, str)
+                or len(value) != 6
+                or not value.isdigit()
+                or int(value[:2]) > 23
+                or int(value[2:4]) > 59
+                or int(value[4:]) > 59
+            ):
+                raise ValueError(f"{label} must be a valid HHMMSS time")
+        if start_time > end_time:
+            raise ValueError("start_time must not be after end_time")
+
+        cursor = end_time
+        bars_by_time = {}
+        for page in range(MAX_INTRADAY_CHART_PAGES):
+            data = self._request(
+                "GET",
+                "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice",
+                tr_id="FHKST03010200",
+                params={
+                    "FID_COND_MRKT_DIV_CODE": "J",
+                    "FID_INPUT_ISCD": symbol,
+                    "FID_INPUT_HOUR_1": cursor,
+                    "FID_PW_DATA_INCU_YN": "Y",
+                    "FID_ETC_CLS_CODE": "",
+                },
+            )
+            rows = data.get("output2") or []
+            if isinstance(rows, dict):
+                rows = [rows]
+
+            page_times = []
+            for row in rows:
+                bar_time = row.get("stck_cntg_hour")
+                if (
+                    not isinstance(bar_time, str)
+                    or len(bar_time) != 6
+                    or not bar_time.isdigit()
+                ):
+                    raise RuntimeError(
+                        f"KIS returned an invalid intraday time for {symbol}"
+                    )
+                close = self._first_number(
+                    row,
+                    ("stck_prpr",),
+                    f"{symbol} intraday close",
+                )
+                if not math.isfinite(close) or close <= 0:
+                    raise RuntimeError(
+                        f"KIS returned an invalid intraday close for {symbol}"
+                    )
+                page_times.append(bar_time)
+                bars_by_time[bar_time] = {"time": bar_time, "close": close}
+
+            if not page_times:
+                break
+            oldest_time = min(page_times)
+            if oldest_time <= start_time:
+                break
+
+            hour, minute = int(oldest_time[:2]), int(oldest_time[2:4])
+            previous_minute = hour * 60 + minute - 1
+            if previous_minute < 0:
+                break
+            next_cursor = f"{previous_minute // 60:02d}{previous_minute % 60:02d}00"
+            if next_cursor >= cursor:
+                raise RuntimeError(
+                    f"KIS intraday pagination did not advance for {symbol}"
+                )
+            cursor = next_cursor
+        else:
+            earliest_time = min(bars_by_time) if bars_by_time else None
+            if earliest_time is None or earliest_time > start_time:
+                raise RuntimeError(
+                    f"KIS returned insufficient intraday history for {symbol}"
+                )
+
+        if not bars_by_time:
+            raise RuntimeError(f"KIS returned no intraday bars for {symbol}")
+        in_range = {
+            key: bar
+            for key, bar in bars_by_time.items()
+            if start_time <= key <= end_time
+        }
+        prior_times = [key for key in bars_by_time if key < start_time]
+        if prior_times:
+            prior_time = max(prior_times)
+            in_range[prior_time] = bars_by_time[prior_time]
+        if not in_range:
+            raise RuntimeError(
+                f"KIS returned no bars in the requested range for {symbol}"
+            )
+        return [in_range[key] for key in sorted(in_range)]
+
+    def daily_closes(self, symbol, start_date, end_date):
+        for label, value in (("start_date", start_date), ("end_date", end_date)):
+            if (
+                not isinstance(value, str)
+                or len(value) != 8
+                or not value.isdigit()
+            ):
+                raise ValueError(f"{label} must be a YYYYMMDD date")
+        if start_date > end_date:
+            raise ValueError("start_date must not be after end_date")
+
+        data = self._request(
+            "GET",
+            "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
+            tr_id="FHKST03010100",
+            params={
+                "FID_COND_MRKT_DIV_CODE": "J",
+                "FID_INPUT_ISCD": symbol,
+                "FID_INPUT_DATE_1": start_date,
+                "FID_INPUT_DATE_2": end_date,
+                "FID_PERIOD_DIV_CODE": "D",
+                "FID_ORG_ADJ_PRC": "0",
+            },
+        )
+        rows = data.get("output2") or []
+        if isinstance(rows, dict):
+            rows = [rows]
+
+        closes = {}
+        for row in rows:
+            day = row.get("stck_bsop_date")
+            if (
+                not isinstance(day, str)
+                or len(day) != 8
+                or not day.isdigit()
+            ):
+                raise RuntimeError(
+                    f"KIS returned an invalid daily date for {symbol}"
+                )
+            close = self._first_number(
+                row,
+                ("stck_clpr",),
+                f"{symbol} daily close",
+            )
+            if not math.isfinite(close) or close <= 0:
+                raise RuntimeError(f"KIS returned an invalid daily close for {symbol}")
+            closes[day] = close
+        if not closes:
+            raise RuntimeError(f"KIS returned no daily closes for {symbol}")
+        return closes
 
     def account_snapshot(self):
         tr_id = "VTTC8434R" if self.env == "demo" else "TTTC8434R"

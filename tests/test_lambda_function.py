@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from lambda_function import (
     _environment_flag,
+    _expected_interval_for_session,
     _submit_rebalance_orders,
     _validate_observations,
     build_order_plan,
@@ -187,6 +188,77 @@ class TestLambdaOrderPlan(unittest.TestCase):
                 ["AAA"],
             )
 
+    def test_accepts_interval_index_as_numeric_string(self):
+        observations = _validate_observations(
+            {
+                "interval_index": " 2 ",
+                "realized_returns": {"AAA": 0.01},
+                "realized_variances": {"AAA": 0.0001},
+            },
+            ["AAA"],
+        )
+
+        self.assertEqual(observations["interval_index"], 2)
+
+    def test_invalid_interval_index_reports_received_value(self):
+        with self.assertRaisesRegex(ValueError, "got 4"):
+            _validate_observations(
+                {
+                    "interval_index": 4,
+                    "realized_returns": {"AAA": 0.01},
+                    "realized_variances": {"AAA": 0.0001},
+                },
+                ["AAA"],
+            )
+
+    def test_interval_progress_resets_when_korea_session_date_changes(self):
+        self.assertEqual(
+            _expected_interval_for_session(
+                {
+                    "session_date": "2026-12-06",
+                    "expected_interval_index": 3,
+                },
+                "2026-12-07",
+            ),
+            (0, True),
+        )
+
+    def test_interval_progress_uses_dynamodb_for_same_session_date(self):
+        self.assertEqual(
+            _expected_interval_for_session(
+                {
+                    "session_date": "2026-12-07",
+                    "expected_interval_index": 2,
+                },
+                "2026-12-07",
+            ),
+            (2, False),
+        )
+
+    def test_completed_session_rejects_duplicate_interval_processing(self):
+        with self.assertRaisesRegex(ValueError, "already been processed"):
+            _expected_interval_for_session(
+                {
+                    "session_date": "2026-12-07",
+                    "expected_interval_index": 0,
+                    "session_complete": True,
+                },
+                "2026-12-07",
+            )
+
+    def test_completed_session_resets_on_the_next_date(self):
+        self.assertEqual(
+            _expected_interval_for_session(
+                {
+                    "session_date": "2026-12-07",
+                    "expected_interval_index": 0,
+                    "session_complete": True,
+                },
+                "2026-12-08",
+            ),
+            (0, True),
+        )
+
     def test_rejects_negative_realized_variance(self):
         with self.assertRaisesRegex(ValueError, "non-negative"):
             _validate_observations(
@@ -300,17 +372,17 @@ class TestLambdaOrderPlan(unittest.TestCase):
                 "os.environ",
                 {"KIS_DRY_RUN": "true", "KIS_ENABLE_ORDERS": "false"},
             ):
-                result = lambda_handler(
-                    {
-                        "interval_index": 0,
+                with patch(
+                    "lambda_function.build_realized_observations",
+                    return_value={
                         "realized_returns": {"AAA": 0.01, "BBB": 0.02},
                         "realized_variances": {"AAA": 0.0001, "BBB": 0.0002},
                     },
-                    None,
-                )
+                ) as fetch_observations:
+                    result = lambda_handler({}, None)
+                self.assertEqual(fetch_observations.call_args.args[2], 0)
                 next_result = lambda_handler(
                     {
-                        "interval_index": 1,
                         "realized_returns": {"AAA": 0.02, "BBB": 0.01},
                         "realized_variances": {"AAA": 0.0002, "BBB": 0.0001},
                     },
@@ -332,6 +404,28 @@ class TestLambdaOrderPlan(unittest.TestCase):
                     },
                     None,
                 )
+            with patch.dict(
+                "os.environ",
+                {
+                    "KIS_DRY_RUN": "false",
+                    "KIS_ENABLE_ORDERS": "true",
+                    "KIS_ENV": "demo",
+                },
+            ), patch(
+                "lambda_function._submit_rebalance_orders",
+                side_effect=RuntimeError("simulated order submission failure"),
+            ), self.assertRaisesRegex(
+                RuntimeError,
+                "simulated order submission failure",
+            ):
+                lambda_handler(
+                    {
+                        "realized_returns": {"AAA": 0.01, "BBB": -0.01},
+                        "realized_variances": {"AAA": 0.0001, "BBB": 0.0001},
+                        "realized_daily_returns": {"AAA": 0.01, "BBB": 0.02},
+                    },
+                    None,
+                )
 
         self.assertTrue(result["dry_run"])
         self.assertTrue(result["model_state_persisted"])
@@ -342,7 +436,6 @@ class TestLambdaOrderPlan(unittest.TestCase):
             client.submitted,
             [("AAA", "SELL", 50), ("BBB", "BUY", 4)],
         )
-        self.assertEqual(table.item["version"], 4)
         self.assertEqual(FakeAllocator.start_calls, [0])
         self.assertEqual(
             FakeAllocator.prior_forecasts[1],
@@ -360,6 +453,11 @@ class TestLambdaOrderPlan(unittest.TestCase):
             4,
         )
         json.dumps(result)
+        failed_state = json.loads(table.item["state"])
+        self.assertEqual(table.item["version"], 5)
+        self.assertEqual(failed_state["expected_interval_index"], 3)
+        self.assertEqual(failed_state["pending_expected_interval_index"], 0)
+        self.assertEqual(failed_state["execution_status"], "submitting")
 
 
 if __name__ == "__main__":
