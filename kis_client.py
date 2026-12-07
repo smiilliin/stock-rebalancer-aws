@@ -1,5 +1,6 @@
 """Small KIS domestic-stock REST client for the QSXI-ISA ETF rebalancer."""
 
+import hashlib
 import json
 import os
 import time
@@ -11,7 +12,7 @@ MAX_BALANCE_PAGES = 10
 
 
 class KISClient:
-    def __init__(self):
+    def __init__(self, token_cache=None):
         self.app_key = os.environ["KIS_APP_KEY"]
         self.app_secret = os.environ["KIS_APP_SECRET"]
         self.account = os.environ["KIS_ACCOUNT"].replace("-", "")
@@ -30,6 +31,10 @@ class KISClient:
         )
         self._token = None
         self._token_expiry = 0
+        self._token_cache = token_cache
+        self._token_cache_key = hashlib.sha256(
+            f"{self.env}:{self.app_key}".encode("utf-8")
+        ).hexdigest()
         self._last_request_at = 0.0
         self._request_interval = float(os.getenv("KIS_REQUEST_INTERVAL_SECONDS", "1.0"))
 
@@ -136,6 +141,16 @@ class KISClient:
     def _access_token(self):
         if self._token and time.time() < self._token_expiry:
             return self._token
+        if self._token_cache is None:
+            self._token, self._token_expiry = self._request_access_token()
+        else:
+            self._token, self._token_expiry = self._token_cache.get_or_create(
+                self._token_cache_key,
+                self._request_access_token,
+            )
+        return self._token
+
+    def _request_access_token(self):
         body = {
             "grant_type": "client_credentials",
             "appkey": self.app_key,
@@ -172,9 +187,9 @@ class KISClient:
                     continue
                 raise RuntimeError(f"KIS token request failed: {exc}") from exc
             break
-        self._token = data["access_token"]
-        self._token_expiry = time.time() + int(data.get("expires_in", 86400)) - 60
-        return self._token
+        token = data["access_token"]
+        expiry = time.time() + int(data.get("expires_in", 86400)) - 60
+        return token, expiry
 
     @staticmethod
     def _first_number(row, names, label):

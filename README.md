@@ -39,7 +39,7 @@ docker build --platform linux/amd64 `
   -t stock-rebalancer-lambda .
 ```
 
-이미지를 ECR에 올려 Lambda 컨테이너 이미지로 배포하고, Lambda 환경변수에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT`, `KIS_ENV`, `DYNAMODB_TABLE_NAME`, `KIS_DRY_RUN`, `KIS_ENABLE_ORDERS`를 설정합니다. 처음에는 `KIS_ENV=demo`, `KIS_DRY_RUN=true`, `KIS_ENABLE_ORDERS=false`로 계획을 검증하세요. DynamoDB 테이블은 문자열 파티션 키 `portfolio_id`로 생성하고, Lambda 실행 역할에 해당 테이블의 `dynamodb:GetItem` 및 `dynamodb:PutItem` 권한을 부여하세요. 상태 항목의 `portfolio_id`는 계좌번호의 SHA-256 해시입니다. 계좌 보유 종목에 맞는 이미지 모델이 있으면 그 모델을 사용하고, 빠진 종목만 Yahoo Finance 최근 700일 데이터로 즉시 학습합니다. 새 모델 캐시는 Lambda의 `/tmp`에 임시 보관되고, 처리 완료된 모델 상태는 DynamoDB에 저장됩니다. fallback 학습이 가능하도록 Lambda에 인터넷 egress를 제공하고, sell 체결확인(최대 90초)과 누락 종목 학습을 고려해 Lambda timeout을 최대 900초로 설정하세요. 선택 환경변수 `YAHOO_TICKER_SUFFIX`는 `.KS` (기본값) 또는 `.KQ`로 설정합니다.
+이미지를 ECR에 올려 Lambda 컨테이너 이미지로 배포하고, Lambda 환경변수에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT`, `KIS_ENV`, `DYNAMODB_TABLE_NAME`, `KIS_DRY_RUN`, `KIS_ENABLE_ORDERS`를 설정합니다. 처음에는 `KIS_ENV=demo`, `KIS_DRY_RUN=true`, `KIS_ENABLE_ORDERS=false`로 계획을 검증하세요. DynamoDB 테이블은 문자열 파티션 키 `portfolio_id`로 생성하고, Lambda 실행 역할에 해당 테이블의 `dynamodb:GetItem` 및 `dynamodb:PutItem` 권한을 부여하세요. 상태 항목의 `portfolio_id`는 계좌번호의 SHA-256 해시이며, 토큰 항목은 `kis-token:<환경·앱 키 해시>` 형식입니다. 토큰도 bearer 자격증명이므로 테이블 접근 권한을 Lambda 역할 등 필요한 주체로 제한하세요. 계좌 보유 종목에 맞는 이미지 모델이 있으면 그 모델을 사용하고, 빠진 종목만 Yahoo Finance 최근 700일 데이터로 즉시 학습합니다. 새 모델 캐시는 Lambda의 `/tmp`에 임시 보관되고, 처리 완료된 모델 상태는 DynamoDB에 저장됩니다. fallback 학습이 가능하도록 Lambda에 인터넷 egress를 제공하고, sell 체결확인(최대 90초)과 누락 종목 학습을 고려해 Lambda timeout을 최대 900초로 설정하세요. 선택 환경변수 `YAHOO_TICKER_SUFFIX`는 `.KS` (기본값) 또는 `.KQ`로 설정합니다.
 
 호출 이벤트는 완료된 구간의 관측치를 전달해야 합니다. `interval_index`는 0~3이고, 각 종목에 대한 `realized_returns`와 `realized_variances`를 포함합니다. 마지막 구간(index 3)에는 `realized_daily_returns`도 필요합니다.
 
@@ -52,6 +52,8 @@ docker build --platform linux/amd64 `
 ```
 
 이 관측치 입력은 GARCH/Kalman 코드의 기존 4구간 데이터 형식을 따릅니다. KIS 잔고/매수가능조회/현금주문 API 경로와 TR ID는 [KIS Developers 공식 포털](https://apiportal.koreainvestment.com/) 및 [한국투자증권 공식 Open API 샘플의 잔고조회](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_balance/inquire_balance.py), [매수가능조회](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_psbl_order/inquire_psbl_order.py), [현금주문](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/order_cash/order_cash.py)를 참고합니다. API 샘플은 매수가능현금에 미수 없는 매수금액 `nrcvb_buy_amt`를 사용하고, 매수가능조회는 1회 최대 1건으로 안내합니다.
+
+KIS 접근토큰은 [공식 인증 샘플](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/kis_auth.py)처럼 만료시각과 함께 저장해 재사용합니다. 공식 [토큰 오류 안내](https://github.com/koreainvestment/open-trading-api#문제-해결-가이드)는 발급 제한을 분당 1회로 설명하므로 “하루 한 개만 발급”으로 단정하기보다 유효한 토큰을 불필요하게 재발급하지 않는 방식으로 관리합니다. Lambda는 실행 컨테이너가 바뀌어도 재사용할 수 있도록 아래 DynamoDB 테이블에 환경 및 앱 키 해시별 토큰을 보관하고, 만료 후 발급은 동시 실행 간 잠금으로 직렬화합니다.
 
 ## 월간 모델 학습 및 ECR 이미지 배포
 
