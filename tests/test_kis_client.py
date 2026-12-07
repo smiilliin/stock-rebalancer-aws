@@ -1,4 +1,5 @@
 import unittest
+from decimal import Decimal
 from unittest.mock import patch
 
 from kis_client import KISClient
@@ -184,6 +185,7 @@ class TestDynamoDBTokenCache(unittest.TestCase):
             from types import SimpleNamespace
 
             self.item = None
+            self.put_calls = []
             self.meta = SimpleNamespace(
                 client=SimpleNamespace(
                     exceptions=SimpleNamespace(
@@ -198,6 +200,7 @@ class TestDynamoDBTokenCache(unittest.TestCase):
             return {"Item": self.item} if self.item else {}
 
         def put_item(self, **kwargs):
+            self.put_calls.append(kwargs)
             condition = kwargs.get("ConditionExpression", "")
             values = kwargs.get("ExpressionAttributeValues", {})
             if condition.startswith("attribute_not_exists(portfolio_id)"):
@@ -233,6 +236,13 @@ class TestDynamoDBTokenCache(unittest.TestCase):
         self.assertEqual(
             table.item["portfolio_id"],
             "kis-token:hashed-app-environment",
+        )
+        self.assertIsInstance(table.item["expires_at"], Decimal)
+        lock_write = table.put_calls[0]
+        self.assertIsInstance(lock_write["Item"]["lock_expires_at"], Decimal)
+        self.assertIsInstance(
+            lock_write["ExpressionAttributeValues"][":now"],
+            Decimal,
         )
 
     def test_replaces_expired_token(self):

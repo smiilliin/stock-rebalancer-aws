@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import uuid
+from decimal import Decimal
 
 from config import REBALANCE_THRESHOLD
 from kis_client import KISClient
@@ -94,8 +95,8 @@ class DynamoDBTokenCache:
             not isinstance(token, str)
             or not token
             or isinstance(expires_at, bool)
-            or not isinstance(expires_at, (int, float))
-            or expires_at <= time.time()
+            or not isinstance(expires_at, (int, float, Decimal))
+            or expires_at <= Decimal(str(time.time()))
         ):
             return None
         return token, float(expires_at)
@@ -127,19 +128,22 @@ class DynamoDBTokenCache:
 
             lock_id = uuid.uuid4().hex
             now = time.time()
+            dynamodb_now = Decimal(str(now))
             try:
                 self.table.put_item(
                     Item={
                         "portfolio_id": item_key,
                         "lock_id": lock_id,
-                        "lock_expires_at": now + _TOKEN_CACHE_LOCK_SECONDS,
+                        "lock_expires_at": Decimal(
+                            str(now + _TOKEN_CACHE_LOCK_SECONDS)
+                        ),
                     },
                     ConditionExpression=(
                         "attribute_not_exists(portfolio_id) OR "
                         "attribute_not_exists(lock_expires_at) OR "
                         "lock_expires_at < :now"
                     ),
-                    ExpressionAttributeValues={":now": now},
+                    ExpressionAttributeValues={":now": dynamodb_now},
                 )
             except self.table.meta.client.exceptions.ConditionalCheckFailedException:
                 time.sleep(min(0.25, remaining))
@@ -151,15 +155,15 @@ class DynamoDBTokenCache:
                     not isinstance(token, str)
                     or not token
                     or isinstance(expires_at, bool)
-                    or not isinstance(expires_at, (int, float))
-                    or expires_at <= time.time()
+                    or not isinstance(expires_at, (int, float, Decimal))
+                    or expires_at <= Decimal(str(time.time()))
                 ):
                     raise RuntimeError("KIS token endpoint returned an invalid token")
                 self.table.put_item(
                     Item={
                         "portfolio_id": item_key,
                         "access_token": token,
-                        "expires_at": expires_at,
+                        "expires_at": Decimal(str(expires_at)),
                     },
                     ConditionExpression="lock_id = :lock_id",
                     ExpressionAttributeValues={":lock_id": lock_id},
