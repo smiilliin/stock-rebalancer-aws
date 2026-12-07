@@ -132,9 +132,31 @@ class TestKISClientRaw(unittest.TestCase):
 
 
 class TestKISClientAccessToken(unittest.TestCase):
+    def test_reuses_token_from_shared_cache(self):
+        class FakeTokenCache:
+            def __init__(self):
+                self.calls = 0
+
+            def get_or_create(self, cache_key, create_token):
+                self.calls += 1
+                self.cache_key = cache_key
+                return "cached-token", 4102444800
+
+        client = object.__new__(KISClient)
+        client._token = None
+        client._token_expiry = 0
+        client._token_cache = FakeTokenCache()
+        client._token_cache_key = "hashed-key"
+
+        self.assertEqual(client._access_token(), "cached-token")
+        self.assertEqual(client._access_token(), "cached-token")
+        self.assertEqual(client._token_cache.calls, 1)
+        self.assertEqual(client._token_cache.cache_key, "hashed-key")
+
     def test_empty_token_response_is_explicit(self):
         client = object.__new__(KISClient)
         client._token = None
+        client._token_cache = None
         client.base_url = "https://example.test"
         client.app_key = "key"
         client.app_secret = "secret"
@@ -149,6 +171,88 @@ class TestKISClientAccessToken(unittest.TestCase):
                     "token endpoint returned a non-JSON response",
                 ):
                     client._access_token()
+
+
+class TestDynamoDBTokenCache(unittest.TestCase):
+    class _ConditionalCheckFailed(Exception):
+        response = {
+            "Error": {"Code": "ConditionalCheckFailedException"},
+        }
+
+    class _FakeTable:
+        def __init__(self):
+            from types import SimpleNamespace
+
+            self.item = None
+            self.meta = SimpleNamespace(
+                client=SimpleNamespace(
+                    exceptions=SimpleNamespace(
+                        ConditionalCheckFailedException=(
+                            TestDynamoDBTokenCache._ConditionalCheckFailed
+                        )
+                    )
+                )
+            )
+
+        def get_item(self, **kwargs):
+            return {"Item": self.item} if self.item else {}
+
+        def put_item(self, **kwargs):
+            condition = kwargs.get("ConditionExpression", "")
+            values = kwargs.get("ExpressionAttributeValues", {})
+            if condition.startswith("attribute_not_exists(portfolio_id)"):
+                now = values[":now"]
+                if (
+                    self.item
+                    and "lock_expires_at" in self.item
+                    and self.item["lock_expires_at"] >= now
+                ):
+                    raise TestDynamoDBTokenCache._ConditionalCheckFailed()
+            elif condition == "lock_id = :lock_id":
+                if not self.item or self.item.get("lock_id") != values[":lock_id"]:
+                    raise TestDynamoDBTokenCache._ConditionalCheckFailed()
+            self.item = kwargs["Item"]
+
+    def test_persists_and_reuses_token_until_expiry(self):
+        from lambda_function import DynamoDBTokenCache
+
+        table = self._FakeTable()
+        cache = DynamoDBTokenCache(table)
+        issued = []
+
+        def create_token():
+            issued.append("token")
+            return "shared-token", 4102444800
+
+        first = cache.get_or_create("hashed-app-environment", create_token)
+        second = cache.get_or_create("hashed-app-environment", create_token)
+
+        self.assertEqual(first, ("shared-token", 4102444800.0))
+        self.assertEqual(second, first)
+        self.assertEqual(issued, ["token"])
+        self.assertEqual(
+            table.item["portfolio_id"],
+            "kis-token:hashed-app-environment",
+        )
+
+    def test_replaces_expired_token(self):
+        from lambda_function import DynamoDBTokenCache
+
+        table = self._FakeTable()
+        table.item = {
+            "portfolio_id": "kis-token:hashed-app-environment",
+            "access_token": "expired-token",
+            "expires_at": 1,
+        }
+        cache = DynamoDBTokenCache(table)
+
+        token = cache.get_or_create(
+            "hashed-app-environment",
+            lambda: ("refreshed-token", 4102444800),
+        )
+
+        self.assertEqual(token, ("refreshed-token", 4102444800.0))
+        self.assertEqual(table.item["access_token"], "refreshed-token")
 
 
 class TestKISClientOrderableCash(unittest.TestCase):

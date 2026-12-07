@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
+import uuid
 
 from config import REBALANCE_THRESHOLD
 from kis_client import KISClient
@@ -15,6 +17,8 @@ _LOGGER = logging.getLogger(__name__)
 _DEPLOYED_GARCH_DIR = Path(__file__).with_name("garch")
 _PACKAGED_GARCH_SOURCE_DIR = Path(__file__).with_name("garch_kalman_rebanalcer")
 _LOCAL_GARCH_DIR = Path(__file__).parents[1] / "garch_kalman_rebanalcer"
+_TOKEN_CACHE_WAIT_SECONDS = 180
+_TOKEN_CACHE_LOCK_SECONDS = 180
 
 
 def _ensure_garch_runtime_path():
@@ -63,6 +67,107 @@ def _get_state_table():
     import boto3
 
     return boto3.resource("dynamodb").Table(table_name)
+
+
+class DynamoDBTokenCache:
+    def __init__(self, table):
+        self.table = table
+
+    @staticmethod
+    def _item_key(cache_key):
+        return f"kis-token:{cache_key}"
+
+    def _read(self, item_key):
+        response = self.table.get_item(
+            Key={"portfolio_id": item_key},
+            ConsistentRead=True,
+        )
+        return response.get("Item")
+
+    @staticmethod
+    def _valid_token(item):
+        if not item:
+            return None
+        token = item.get("access_token")
+        expires_at = item.get("expires_at")
+        if (
+            not isinstance(token, str)
+            or not token
+            or isinstance(expires_at, bool)
+            or not isinstance(expires_at, (int, float))
+            or expires_at <= time.time()
+        ):
+            return None
+        return token, float(expires_at)
+
+    def _release_lock(self, item_key, lock_id):
+        try:
+            self.table.put_item(
+                Item={
+                    "portfolio_id": item_key,
+                    "lock_id": lock_id,
+                    "lock_expires_at": 0,
+                },
+                ConditionExpression="lock_id = :lock_id",
+                ExpressionAttributeValues={":lock_id": lock_id},
+            )
+        except self.table.meta.client.exceptions.ConditionalCheckFailedException:
+            pass
+
+    def get_or_create(self, cache_key, create_token):
+        item_key = self._item_key(cache_key)
+        deadline = time.monotonic() + _TOKEN_CACHE_WAIT_SECONDS
+        while True:
+            cached = self._valid_token(self._read(item_key))
+            if cached is not None:
+                return cached
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("Timed out waiting for the KIS token cache")
+
+            lock_id = uuid.uuid4().hex
+            now = time.time()
+            try:
+                self.table.put_item(
+                    Item={
+                        "portfolio_id": item_key,
+                        "lock_id": lock_id,
+                        "lock_expires_at": now + _TOKEN_CACHE_LOCK_SECONDS,
+                    },
+                    ConditionExpression=(
+                        "attribute_not_exists(portfolio_id) OR "
+                        "attribute_not_exists(lock_expires_at) OR "
+                        "lock_expires_at < :now"
+                    ),
+                    ExpressionAttributeValues={":now": now},
+                )
+            except self.table.meta.client.exceptions.ConditionalCheckFailedException:
+                time.sleep(min(0.25, remaining))
+                continue
+
+            try:
+                token, expires_at = create_token()
+                if (
+                    not isinstance(token, str)
+                    or not token
+                    or isinstance(expires_at, bool)
+                    or not isinstance(expires_at, (int, float))
+                    or expires_at <= time.time()
+                ):
+                    raise RuntimeError("KIS token endpoint returned an invalid token")
+                self.table.put_item(
+                    Item={
+                        "portfolio_id": item_key,
+                        "access_token": token,
+                        "expires_at": expires_at,
+                    },
+                    ConditionExpression="lock_id = :lock_id",
+                    ExpressionAttributeValues={":lock_id": lock_id},
+                )
+                return token, float(expires_at)
+            except Exception:
+                self._release_lock(item_key, lock_id)
+                raise
 
 
 def _portfolio_id(account):
@@ -372,7 +477,7 @@ def lambda_handler(event, context):
         )
 
     state_table = _get_state_table()
-    client = KISClient()
+    client = KISClient(token_cache=DynamoDBTokenCache(state_table))
     positions = client.account_snapshot()
     if not positions:
         raise RuntimeError("No current holdings; cannot derive starting weights")
