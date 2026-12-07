@@ -41,6 +41,8 @@ docker build --platform linux/amd64 `
 
 이미지를 ECR에 올려 Lambda 컨테이너 이미지로 배포하고, Lambda 환경변수에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT`, `KIS_ENV`, `DYNAMODB_TABLE_NAME`, `KIS_DRY_RUN`, `KIS_ENABLE_ORDERS`를 설정합니다. 처음에는 `KIS_ENV=demo`, `KIS_DRY_RUN=true`, `KIS_ENABLE_ORDERS=false`로 계획을 검증하세요. DynamoDB 테이블은 문자열 파티션 키 `portfolio_id`로 생성하고, Lambda 실행 역할에 해당 테이블의 `dynamodb:GetItem` 및 `dynamodb:PutItem` 권한을 부여하세요. 상태 항목의 `portfolio_id`는 계좌번호의 SHA-256 해시이며, 토큰 항목은 `kis-token:<환경·앱 키 해시>` 형식입니다. 토큰도 bearer 자격증명이므로 테이블 접근 권한을 Lambda 역할 등 필요한 주체로 제한하세요. 계좌 보유 종목에 맞는 이미지 모델이 있으면 그 모델을 사용하고, 빠진 종목만 Yahoo Finance 최근 700일 데이터로 즉시 학습합니다. 새 모델 캐시는 Lambda의 `/tmp`에 임시 보관되고, 처리 완료된 모델 상태는 DynamoDB에 저장됩니다. fallback 학습이 가능하도록 Lambda에 인터넷 egress를 제공하고, sell 체결확인(최대 90초)과 누락 종목 학습을 고려해 Lambda timeout을 최대 900초로 설정하세요. 선택 환경변수 `YAHOO_TICKER_SUFFIX`는 `.KS` (기본값) 또는 `.KQ`로 설정합니다.
 
+단계별 진행 로그를 보려면 Lambda의 **Configuration → Monitoring and operations tools → Logging configuration**에서 **Application log level**을 `INFO`로 설정하세요. 컨테이너 이미지를 새로 빌드·푸시한 뒤 Lambda 함수도 새 이미지로 업데이트해야 변경 사항이 적용됩니다.
+
 EventBridge Scheduler는 같은 Lambda 함수를 직접 호출할 수 있습니다. 이벤트에 `interval_index`와 관측값을 넣지 않으면 Lambda가 DynamoDB에서 다음 구간 번호를 확인하고 KIS API에서 데이터를 가져옵니다. AWS Scheduler에는 `Asia/Seoul` 시간대로 다음 4개 일정을 만들고 각 일정의 입력은 `{}`로 설정합니다. KIS 데이터 준비 지연을 고려해 각 구간 경계 이후 약 5분 뒤에 실행합니다. 기존 DynamoDB 상태에 `session_date`가 없는 첫 배포 호출은 해당 날짜의 구간 0부터 다시 시작합니다.
 
 | 구간 | Scheduler 실행 시각 (KST) |
