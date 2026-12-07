@@ -43,6 +43,8 @@ docker build --platform linux/amd64 `
 
 EventBridge Scheduler는 같은 Lambda 함수를 직접 호출할 수 있습니다. 이벤트에 `interval_index`와 관측값을 넣지 않으면 Lambda가 DynamoDB에서 다음 구간 번호를 확인하고 KIS API에서 데이터를 가져옵니다. AWS Scheduler에는 `Asia/Seoul` 시간대로 다음 4개 일정을 만들고 각 일정의 입력은 `{}`로 설정합니다. KIS 데이터 준비 지연을 고려해 각 구간 경계 이후 약 5분 뒤에 실행합니다. 기존 DynamoDB 상태에 `session_date`가 없는 첫 배포 호출은 해당 날짜의 구간 0부터 다시 시작합니다.
 
+CloudWatch에는 `rebalance_observations`, `rebalance_allocation`, `rebalance_order_plan`, `rebalance_execution` 구조화 로그가 기록됩니다. 여기에는 종목별 수익률·분산, 리스크 신호와 목표 비중, 주문 계획과 제출 결과가 포함되며 계좌번호와 인증정보는 기록하지 않습니다. 보유/주문 정보가 포함되므로 CloudWatch Logs 접근 권한과 보존 기간을 제한하세요.
+
 | 구간 | Scheduler 실행 시각 (KST) |
 |---|---:|
 | 0 | 10:43 |
