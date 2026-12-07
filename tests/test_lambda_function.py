@@ -367,7 +367,9 @@ class TestLambdaOrderPlan(unittest.TestCase):
         ), patch(
             "lambda_function._serialize_models",
             return_value='{"models":{}}',
-        ), patch("lambda_function.KISClient", return_value=client):
+        ), patch("lambda_function.KISClient", return_value=client), patch(
+            "lambda_function._LOGGER.info"
+        ) as log_info:
             with patch.dict(
                 "os.environ",
                 {"KIS_DRY_RUN": "true", "KIS_ENABLE_ORDERS": "false"},
@@ -453,6 +455,34 @@ class TestLambdaOrderPlan(unittest.TestCase):
             4,
         )
         json.dumps(result)
+        log_records = [
+            json.loads(call.args[1]) for call in log_info.call_args_list
+            if len(call.args) > 1 and call.args[0] == "%s"
+        ]
+        log_events = {record["event"] for record in log_records}
+        self.assertTrue(
+            {
+                "rebalance_observations",
+                "rebalance_allocation",
+                "rebalance_order_plan",
+                "rebalance_execution",
+            }.issubset(log_events)
+        )
+        dry_run_plan = next(
+            record
+            for record in log_records
+            if record["event"] == "rebalance_order_plan"
+            and record["dry_run"]
+        )
+        self.assertEqual(dry_run_plan["decision"], "dry_run_only")
+        live_execution = next(
+            record
+            for record in log_records
+            if record["event"] == "rebalance_execution"
+            and not record["dry_run"]
+        )
+        self.assertEqual(live_execution["order_status"], "submitted")
+        self.assertEqual(len(live_execution["submitted_orders"]), 2)
         failed_state = json.loads(table.item["state"])
         self.assertEqual(table.item["version"], 5)
         self.assertEqual(failed_state["expected_interval_index"], 3)
