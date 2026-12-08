@@ -8,7 +8,7 @@ from config import (
     LEVERAGE_URL,
     PORTFOLIOS,
     REBALANCE_THRESHOLD,
-    SYMBOL_LABELS,
+    format_symbol,
 )
 from kis_client import KISClient
 
@@ -160,9 +160,8 @@ def print_plan(title, orders):
     print(f"\n--- {title} ---")
 
     for order in orders:
-        label = SYMBOL_LABELS.get(order["symbol"], order["symbol"])
         print(
-            f"{order['symbol']} {label:5} "
+            f"{format_symbol(order['symbol']):32} "
             f"{order['action']:24} "
             f"{order['current_weight']:6.2%} -> "
             f"{order['target_weight']:6.2%} | "
@@ -239,7 +238,7 @@ def main():
         print("\n--- NON-TARGET HOLDINGS ---")
         for order in unexpected_sells:
             print(
-                f"{order['symbol']} SELL {order['qty']} shares "
+                f"{format_symbol(order['symbol'])} SELL {order['qty']} shares "
                 f"(value ₩{order['market_value']:,.0f})"
             )
 
@@ -250,7 +249,7 @@ def main():
         for order in unexpected_sells:
             result = client.submit_market_order(order["symbol"], "SELL", order["qty"])
             print(
-                f"NON-TARGET SELL submitted: {order['symbol']} "
+                f"NON-TARGET SELL submitted: {format_symbol(order['symbol'])} "
                 f"qty={order['qty']} response={result.get('output')}"
             )
 
@@ -295,7 +294,7 @@ def main():
     for order in sells:
         result = client.submit_market_order(order["symbol"], "SELL", order["qty"])
         print(
-            f"SELL submitted: {order['symbol']} "
+            f"SELL submitted: {format_symbol(order['symbol'])} "
             f"qty={order['qty']} response={result.get('output')}"
         )
 
@@ -336,7 +335,7 @@ def main():
 
         if qty <= 0:
             print(
-                f"BUY skipped: {symbol}; insufficient budget "
+                f"BUY skipped: {format_symbol(symbol)}; insufficient budget "
                 f"(available budget ₩{available_budget:,.0f})"
             )
             continue
@@ -348,7 +347,7 @@ def main():
         available_budget -= estimated_cost
 
         print(
-            f"BUY submitted: {symbol} qty={qty} "
+            f"BUY submitted: {format_symbol(symbol)} qty={qty} "
             f"estimated cost ₩{estimated_cost:,.0f} "
             f"response={result.get('output')}"
         )
