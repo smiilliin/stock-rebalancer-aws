@@ -5,6 +5,7 @@ from unittest.mock import patch
 from lambda_function import (
     _environment_flag,
     _expected_interval_for_session,
+    _log_rebalance_event,
     _submit_rebalance_orders,
     _validate_observations,
     build_order_plan,
@@ -14,6 +15,19 @@ from lambda_function import (
 
 
 class TestLambdaOrderPlan(unittest.TestCase):
+    def test_rebalance_event_includes_name_for_each_symbol(self):
+        with patch("lambda_function._LOGGER.info") as log_info:
+            _log_rebalance_event(
+                "rebalance_order_plan",
+                None,
+                symbols=["379810"],
+            )
+
+        self.assertEqual(
+            log_info.call_args.kwargs["extra"]["symbols"],
+            [{"symbol": "379810", "name": "KODEX 미국나스닥100"}],
+        )
+
     def test_environment_flags_reject_unknown_values(self):
         with patch.dict("os.environ", {"KIS_DRY_RUN": "maybe"}):
             with self.assertRaisesRegex(ValueError, "KIS_DRY_RUN"):
@@ -468,6 +482,15 @@ class TestLambdaOrderPlan(unittest.TestCase):
                 "rebalance_order_plan",
                 "rebalance_execution",
             }.issubset(log_events)
+        )
+        self.assertTrue(
+            all(
+                record["symbols"] == [
+                    {"symbol": "AAA", "name": "AAA"},
+                    {"symbol": "BBB", "name": "BBB"},
+                ]
+                for record in log_records
+            )
         )
         dry_run_plan = next(
             record

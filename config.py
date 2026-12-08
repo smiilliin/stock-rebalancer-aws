@@ -24,6 +24,12 @@ SYMBOL_LABELS = {
     "0064K0": "KODEX 금액티브",
 }
 
+
+def format_symbol(symbol):
+    label = SYMBOL_LABELS.get(symbol)
+    return f"{symbol} ({label})" if label else symbol
+
+
 REBALANCE_THRESHOLD = 0.02
 
 # Safe defaults: KIS paper environment and order submission disabled.

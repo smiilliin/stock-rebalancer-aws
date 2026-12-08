@@ -13,7 +13,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from config import REBALANCE_THRESHOLD
+from config import REBALANCE_THRESHOLD, SYMBOL_LABELS, format_symbol
 from kis_client import KISClient
 from main import BUY_CASH_BUFFER, calculate_orders, wait_for_full_sells
 from market_observations import build_realized_observations
@@ -282,10 +282,14 @@ def _number(value, label):
     return number
 
 
-def _log_rebalance_event(event_name, context, **fields):
+def _log_rebalance_event(event_name, context, *, symbols=(), **fields):
     record = {
         "event": event_name,
         "request_id": getattr(context, "aws_request_id", None),
+        "symbols": [
+            {"symbol": symbol, "name": SYMBOL_LABELS.get(symbol, symbol)}
+            for symbol in sorted(set(symbols))
+        ],
         **fields,
     }
     _LOGGER.info("rebalance event", extra=record)
@@ -422,7 +426,10 @@ def load_or_train_models_for_holdings(
     if any(not ticker or "." in ticker for ticker in missing):
         raise ValueError("Expected KIS ticker codes without Yahoo suffixes")
 
-    _LOGGER.info("Training missing GARCH models for holdings: %s", ", ".join(missing))
+    _LOGGER.info(
+        "Training missing GARCH models for holdings: %s",
+        ", ".join(format_symbol(ticker) for ticker in missing),
+    )
     fetch_yahoo_data, train_universe, save_trained_models = training_runtime_loader()
     yahoo_to_kis = {f"{ticker}{yahoo_suffix}": ticker for ticker in missing}
     yahoo_data = fetch_yahoo_data(tuple(yahoo_to_kis), lookback_days=700)
@@ -636,6 +643,7 @@ def lambda_handler(event, context):
         _log_rebalance_event(
             "rebalance_observations",
             context,
+            symbols=positions,
             session_date=session_date,
             interval_index=interval_index,
             source="event" if observation_event is event else "kis",
@@ -735,6 +743,7 @@ def lambda_handler(event, context):
         _log_rebalance_event(
             "rebalance_allocation",
             context,
+            symbols=positions,
             session_date=session_date,
             interval_index=interval_index,
             current_weights=current_weights,
@@ -778,6 +787,7 @@ def lambda_handler(event, context):
         _log_rebalance_event(
             "rebalance_order_plan",
             context,
+            symbols=positions,
             session_date=session_date,
             interval_index=interval_index,
             decision=order_decision,
@@ -863,6 +873,7 @@ def lambda_handler(event, context):
         _log_rebalance_event(
             "rebalance_execution",
             context,
+            symbols=positions,
             session_date=session_date,
             interval_index=interval_index,
             dry_run=dry_run,

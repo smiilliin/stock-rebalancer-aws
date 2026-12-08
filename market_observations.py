@@ -4,6 +4,8 @@ import time
 from datetime import date, datetime, time as datetime_time, timedelta
 from zoneinfo import ZoneInfo
 
+from config import format_symbol
+
 
 _LOGGER = logging.getLogger(__name__)
 _KOREA_TIMEZONE = ZoneInfo("Asia/Seoul")
@@ -104,7 +106,7 @@ def build_realized_observations(
         ticker_started_at = time.monotonic()
         _LOGGER.info(
             "market_observations status=start ticker=%s interval=%d",
-            ticker,
+            format_symbol(ticker),
             interval_index,
         )
         bars = client.intraday_bars(
@@ -170,7 +172,7 @@ def build_realized_observations(
         _LOGGER.info(
             "market_observations status=done ticker=%s interval=%d "
             "duration_ms=%.0f",
-            ticker,
+            format_symbol(ticker),
             interval_index,
             (time.monotonic() - ticker_started_at) * 1000,
         )
