@@ -283,13 +283,27 @@ def _number(value, label):
 
 
 def _log_rebalance_event(event_name, context, *, symbols=(), **fields):
+    position_names = (
+        {
+            symbol: position.get("name")
+            for symbol, position in symbols.items()
+            if isinstance(position, dict)
+        }
+        if isinstance(symbols, dict)
+        else {}
+    )
+    symbol_names = {
+        symbol: position_names.get(symbol) or SYMBOL_LABELS.get(symbol, symbol)
+        for symbol in sorted(set(symbols))
+    }
     record = {
         "event": event_name,
         "request_id": getattr(context, "aws_request_id", None),
         "symbols": [
-            {"symbol": symbol, "name": SYMBOL_LABELS.get(symbol, symbol)}
-            for symbol in sorted(set(symbols))
+            {"symbol": symbol, "name": symbol_names[symbol]}
+            for symbol in symbol_names
         ],
+        "symbol_names": symbol_names,
         **fields,
     }
     _LOGGER.info("rebalance event", extra=record)

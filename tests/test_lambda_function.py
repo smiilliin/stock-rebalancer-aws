@@ -20,12 +20,16 @@ class TestLambdaOrderPlan(unittest.TestCase):
             _log_rebalance_event(
                 "rebalance_order_plan",
                 None,
-                symbols=["379810"],
+                symbols={"379810": {"name": "KODEX 미국나스닥100"}},
             )
 
         self.assertEqual(
             log_info.call_args.kwargs["extra"]["symbols"],
             [{"symbol": "379810", "name": "KODEX 미국나스닥100"}],
+        )
+        self.assertEqual(
+            log_info.call_args.kwargs["extra"]["symbol_names"],
+            {"379810": "KODEX 미국나스닥100"},
         )
 
     def test_environment_flags_reject_unknown_values(self):
@@ -489,6 +493,7 @@ class TestLambdaOrderPlan(unittest.TestCase):
                     {"symbol": "AAA", "name": "AAA"},
                     {"symbol": "BBB", "name": "BBB"},
                 ]
+                and record["symbol_names"] == {"AAA": "AAA", "BBB": "BBB"}
                 for record in log_records
             )
         )
