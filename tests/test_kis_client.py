@@ -392,7 +392,12 @@ class TestKISClientBalancePagination(unittest.TestCase):
             (
                 {
                     "output1": [
-                        {"pdno": "005930", "hldg_qty": "2", "evlu_amt": "100"}
+                        {
+                            "pdno": "005930",
+                            "prdt_name": "삼성전자",
+                            "hldg_qty": "2",
+                            "evlu_amt": "100",
+                        }
                     ],
                     "ctx_area_fk100": "FK",
                     "ctx_area_nk100": "NK",
@@ -422,6 +427,8 @@ class TestKISClientBalancePagination(unittest.TestCase):
             set(holdings),
             {"005930", "000660"},
         )
+        self.assertEqual(holdings["005930"]["name"], "삼성전자")
+        self.assertEqual(holdings["000660"]["name"], "000660")
         self.assertEqual(calls[1][2]["tr_cont"], "N")
         self.assertEqual(calls[1][2]["params"]["CTX_AREA_FK100"], "FK")
         self.assertEqual(calls[1][2]["params"]["CTX_AREA_NK100"], "NK")

@@ -450,7 +450,11 @@ class KISClient:
                 if qty <= 0:
                     continue
                 market_value = self._first_number(row, ("evlu_amt",), "market value")
-                holdings[symbol] = {"qty": qty, "market_value": market_value}
+                holdings[symbol] = {
+                    "qty": qty,
+                    "market_value": market_value,
+                    "name": row.get("prdt_name") or symbol,
+                }
 
             if next_page not in {"M", "F"}:
                 return holdings
