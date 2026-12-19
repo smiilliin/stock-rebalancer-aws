@@ -1,65 +1,57 @@
-# STOCK-REBALANCER-AWS KIS Rebalancer
+# Toss Securities CRRA Rebalancer
 
-한국투자증권 Open API로 국내 상장 ETF를 QSXI-ISA 목표 비중에 맞춰 리밸런싱합니다. GARCH/KALMAN 모델을 사용합니다.
+The command line rebalancer estimates portfolio weights with the `simple-CRRA-rebalancer` project and trades through the Toss Securities Open API. The portfolio is intentionally fixed to the seven CRRA project tickers: `V`, `KO`, `MMM`, `TMO`, `KMI`, `LIN`, and `BOXX`.
 
-## 설정
+## Setup
 
-`.env`에 한국투자증권 Open API 앱 키와 계좌 정보를 설정합니다. 계좌번호는 `8자리-2자리` 또는 10자리로 입력합니다.
+Create a Toss Open API client in Toss WTS, register the IP address that will run this program, and copy `.env.example` to `.env`. `TOSS_ACCOUNT_SEQ` is the numeric `accountSeq` from `GET /api/v1/accounts`, not an account number.
 
 ```dotenv
-KIS_APP_KEY=발급받은_APP_KEY
-KIS_APP_SECRET=발급받은_APP_SECRET
-KIS_ACCOUNT=12345678-01
-KIS_ENV=demo
-KIS_DRY_RUN=true
-KIS_ENABLE_ORDERS=false
+TOSS_CLIENT_ID=your_client_id
+TOSS_CLIENT_SECRET=your_client_secret
+TOSS_ACCOUNT_SEQ=1
+TOSS_DRY_RUN=true
+TOSS_ENABLE_ORDERS=false
 ```
 
-`KIS_ENV=demo`는 모의투자, `real`은 실전 환경입니다. 처음에는 모의 환경과 드라이런으로 잔고·시세·주문계획을 확인하세요. 모의 주문을 제출하려면 `KIS_DRY_RUN=false`와 `KIS_ENABLE_ORDERS=true`가 모두 필요합니다. 실전 주문은 `KIS_ENV=real`까지 명시해야 하며, 같은 두 주문 설정도 켜야 합니다.
+Install dependencies and run a dry run locally:
 
-```bash
+```powershell
+uv sync
 uv run python main.py
 ```
 
+## Portfolio and execution
 
-## AWS Lambda (GARCH/Kalman 드라이런)
+- CRRA risk aversion is `gamma=8`; the weight search uses adjusted daily candles, at most 200 observations per ticker, and 20,000 Dirichlet candidates.
+- Target weights are calculated once per ISO week using only candles dated before that week's Monday, then saved and reused for every run that week. If no saved weights exist, the first run calculates and saves them.
+- Weekly targets are stored in a local JSON file. Set `TOSS_WEEKLY_WEIGHTS_FILE` to a persistent EC2 path, such as `/var/lib/stock-rebalancer/weekly_weights.json`, and make sure the service user can write there. The default is `weekly_weights.json` beside the project.
+- The order plan uses USD account holdings plus USD buying power, whole-share quantities, and a 2 percentage-point rebalance band.
+- The first run is read-only. Order submission requires both `TOSS_DRY_RUN=false` and `TOSS_ENABLE_ORDERS=true`.
+- Live orders are market orders with `clientOrderId` idempotency keys. The API accepting an order does not mean it filled. After any sell orders, the runner stops so holdings can be refreshed before a separate run submits buys.
+- The implementation refuses to proceed when it sees non-USD or out-of-portfolio holdings.
 
-`lambda_function.py`는 현재 계좌의 보유 종목과 평가액 비중을 전략의 시작 비중으로 삼고, 해당 티커들의 GARCH/Kalman 모델로 새 목표 비중을 계산합니다. 이번 버전은 주문을 제출하지 않고 주문계획만 반환합니다. 호출 이벤트가 구간별 관측치(`realized_returns`, `realized_variances`, 마지막 구간의 `realized_daily_returns`)를 계속 전달해야 하며, 이 관측치를 자동으로 조회하지는 않습니다. 구간 예측값, 업데이트된 GARCH/Kalman 모델 상태, EWMA 위험 상태와 다음에 처리할 구간 번호는 DynamoDB에 저장해 다음 Lambda 실행에서 이어 씁니다. 첫 호출은 `interval_index: 0`으로 시작하고 이후 `0 → 1 → 2 → 3 → 0` 순서로 호출해야 합니다.
+## Docker Hub and EC2
 
-Lambda 이미지 빌드에는 두 프로젝트가 같은 워크스페이스에 있어야 합니다. 이미지에 포함된 `trained_models.json`은 사전 학습 모델이며, 현재 계좌의 티커와 맞는 모델이 없더라도 handler는 중단하지 않고 해당 티커를 실행 중 학습합니다. 소스의 `garch_kalman_rebanalcer/trained_models.json`은 샘플 모델이고, 월간 workflow가 생성하는 루트 `trained_models.json`을 이미지에 포함하는 것을 권장합니다.
+The Docker image is published to `smiilliin/stock-rebalancer-aws`. Create that repository in Docker Hub, then add the GitHub Actions repository secret `DOCKERHUB_TOKEN` (a Docker Hub access token). Publishing runs on pushes to `master` and from the Actions `workflow_dispatch` button. Each run pushes both `latest` and the commit SHA tag for `linux/amd64` and `linux/arm64`.
 
-워크스페이스 루트에서 모델 파일을 준비한 뒤 컨테이너 이미지를 빌드합니다.
+The container runs the rebalancer once and exits. On EC2, schedule `docker run` with cron or a systemd timer. Mount a persistent volume at `/var/lib/stock-rebalancer` so the saved weekly targets survive container replacement:
 
-```powershell
-docker build --platform linux/amd64 `
-  --build-arg GARCH_MODEL_FILE=trained_models.json `
-  -f Dockerfile `
-  -t stock-rebalancer-lambda .
+```bash
+docker volume create stock-rebalancer-state
+docker pull smiilliin/stock-rebalancer-aws:latest
+docker run --rm --env-file /opt/stock-rebalancer/.env \
+  -v stock-rebalancer-state:/var/lib/stock-rebalancer \
+  smiilliin/stock-rebalancer-aws:latest
 ```
 
-이미지를 ECR에 올려 Lambda 컨테이너 이미지로 배포하고, Lambda 환경변수에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT`, `KIS_ENV` (`demo` 또는 `real`), `DYNAMODB_TABLE_NAME`을 설정합니다. DynamoDB 테이블은 문자열 파티션 키 `portfolio_id`로 생성하고, Lambda 실행 역할에 해당 테이블의 `dynamodb:GetItem` 및 `dynamodb:PutItem` 권한을 부여하세요. 상태 항목의 `portfolio_id`는 계좌번호의 SHA-256 해시입니다. 계좌 보유 종목에 맞는 이미지 모델이 있으면 그 모델을 사용하고, 빠진 종목만 Yahoo Finance 최근 700일 데이터로 즉시 학습합니다. 새 모델 캐시는 Lambda의 `/tmp`에 임시 보관되고, 처리 완료된 모델 상태는 DynamoDB에 저장됩니다. fallback 학습이 가능하도록 Lambda에 인터넷 egress를 제공하고, 누락 종목이 생길 수 있는 동안 timeout을 최대 900초로 설정하세요. 선택 환경변수 `YAHOO_TICKER_SUFFIX`는 `.KS` (기본값) 또는 `.KQ`로 설정합니다. 실전 주문 제출 기능은 이 Lambda handler에 포함되어 있지 않습니다.
+Keep `.env` on the EC2 host and set the live-order flags only after reviewing the dry-run output. The image does not contain credentials or the weekly state file.
 
-호출 이벤트는 완료된 구간의 관측치를 전달해야 합니다. `interval_index`는 0~3이고, 각 종목에 대한 `realized_returns`와 `realized_variances`를 포함합니다. 마지막 구간(index 3)에는 `realized_daily_returns`도 필요합니다.
+The Toss API exposes at most 200 candles per request. This means the CRRA estimate uses roughly 200 recent trading sessions rather than the longer Yahoo Finance history used by the research project. Toss API access also requires the caller's IP to be registered in Toss WTS.
 
-```json
-{
-  "interval_index": 0,
-  "realized_returns": {"005930": 0.002},
-  "realized_variances": {"005930": 0.0001}
-}
-```
+## API references
 
-이 관측치 입력은 GARCH/Kalman 코드의 기존 4구간 데이터 형식을 따릅니다. KIS 잔고/매수가능조회/현금주문 API 경로와 TR ID는 [KIS Developers 공식 포털](https://apiportal.koreainvestment.com/) 및 [한국투자증권 공식 Open API 샘플의 잔고조회](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_balance/inquire_balance.py), [매수가능조회](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_psbl_order/inquire_psbl_order.py), [현금주문](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/order_cash/order_cash.py)를 참고합니다. API 샘플은 매수가능현금에 미수 없는 매수금액 `nrcvb_buy_amt`를 사용하고, 매수가능조회는 1회 최대 1건으로 안내합니다.
+- [Toss Securities Open API guide](https://developers.tossinvest.com/)
+- [Market data and candle API](https://developers.tossinvest.com/docs/market-data)
 
-## 월간 모델 학습 및 ECR 이미지 배포
-
-`.github/workflows/train-and-release-image.yaml`은 매월 2일 06:00 KST에 실행됩니다. 사전 학습할 티커 목록이 있으면 Yahoo Finance 최근 700일 데이터를 학습하고, 모델을 Docker 이미지에 포함해 ECR에 `latest`와 날짜별 태그로 푸시합니다. 목록이 비어 있으면 사전 학습만 건너뛰고, 빈 모델 목록을 이미지에 넣어 release합니다. Lambda 호환을 위해 `linux/amd64` 단일 플랫폼으로 빌드하고 Buildx provenance를 비활성화합니다. 이 목록은 실행 시점의 계좌 티커를 제한하지 않습니다. Lambda는 실제 계좌 보유 종목으로 리밸런싱하며, 이미지에 모델이 없는 티커는 실행 중 학습합니다. Lambda 주문은 실행하지 않고 새 이미지 release까지만 합니다. 목록이 설정되어 있을 때 사전 학습에 실패하면 이미지도 푸시되지 않습니다.
-
-GitHub 저장소 설정에서 다음을 지정합니다.
-
-- **Secret**: `AWS_ROLE_ARN` (GitHub Actions OIDC가 맡을 IAM 역할)
-- **Variables**: 필수 `AWS_REGION`, `ECR_REPOSITORY`; 선택 `TRAINING_TICKERS` (쉼표 구분 KIS 종목 코드, 예: `005930,000660`; 비워두면 사전 학습 생략), `YAHOO_TICKER_SUFFIX` (기본 `.KS`, KOSDAQ 종목만 있으면 `.KQ`)
-
-수동 `workflow_dispatch` 실행에서는 `training_tickers` 입력으로 저장소 변수의 사전 학습 목록을 덮어쓸 수 있습니다. 정기 실행은 저장소 변수 `TRAINING_TICKERS`를 사용합니다. AWS 장기 access key/token을 workflow 입력으로 전달하지 않습니다. OIDC가 단기 AWS 자격증명을 발급하므로 IAM 역할의 신뢰 정책과 ECR push 권한을 설정하고, ECR 저장소는 미리 생성해야 합니다. 이 저장소에서 GitHub가 발급한 현재 OIDC `sub`는 `repo:smiilliin@121614843/stock-rebalancer-aws@1483415431:ref:refs/heads/master`입니다. IAM 역할의 `token.actions.githubusercontent.com:sub` 조건은 workflow 실행 로그에 나온 값과 정확히 일치해야 합니다. 사전 학습 티커를 Yahoo Finance에서 조회할 수 없거나 학습 가능한 이력이 부족하면 workflow가 실패합니다.
-
-ECR에 새 이미지가 올라와도 이미 생성된 Lambda 함수가 자동으로 새 이미지 digest로 바뀌지는 않습니다. 현재 workflow는 이미지 release까지만 수행하며, Lambda 코드 업데이트는 별도 배포 단계입니다.
+Account and order endpoints require `X-Tossinvest-Account`; price and candle endpoints require only the OAuth bearer token.

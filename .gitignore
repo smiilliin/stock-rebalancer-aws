@@ -8,7 +8,10 @@ wheels/
 
 # Virtual environments
 .venv
+.uv-cache
 
 .env
 .env.git
 trained_models.json
+weekly_weights.json
+weekly_weights.json.tmp

@@ -1,0 +1,25 @@
+[project]
+name = "simple-crra-rebalancer"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Lee Ji Hwan", email = "smiilliin00@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "arch>=9.0.0",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "yfinance>=1.9.0",
+]
+
+[project.scripts]
+main0 = "simple_crra_rebalancer.main:main0"
+main1 = "simple_crra_rebalancer.main:main1"
+main2 = "simple_crra_rebalancer.main:main2"
+main3 = "simple_crra_rebalancer.main:main3"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"

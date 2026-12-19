@@ -3,9 +3,12 @@
 !.env.example
 .git
 .venv
+.uv-cache
 **/.git
 **/.venv
 **/__pycache__
 **/*.py[cod]
+weekly_weights.json
+weekly_weights.json.tmp
 tests
 **/tests
