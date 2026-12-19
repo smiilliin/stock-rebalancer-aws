@@ -1,6 +1,7 @@
 import unittest
 import json
-from io import BytesIO
+from io import BytesIO, StringIO
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from main import (
@@ -8,6 +9,7 @@ from main import (
     build_unexpected_sell_orders,
     calculate_orders,
     fetch_leverage,
+    print_plan,
 )
 
 
@@ -71,6 +73,27 @@ class TestDynamicLeverageWeights(unittest.TestCase):
             orders[0]["target_value"],
             791_472 * weights["379810"],
         )
+
+
+class TestRebalanceLogs(unittest.TestCase):
+    def test_plan_prints_symbol_code_and_name(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            print_plan(
+                "INITIAL PLAN",
+                [
+                    {
+                        "symbol": "379810",
+                        "action": "HOLD",
+                        "current_weight": 0.35,
+                        "target_weight": 0.35,
+                        "difference": 0,
+                        "qty": 0,
+                    }
+                ],
+            )
+
+        self.assertIn("379810 (KODEX 미국나스닥100)", output.getvalue())
 
 
 if __name__ == "__main__":
