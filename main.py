@@ -3,12 +3,13 @@
 import math
 import os
 import uuid
-from datetime import datetime, time
-from zoneinfo import ZoneInfo
+from datetime import datetime
 
+import numpy as np
 import pandas as pd
+import yfinance as yf
 from dotenv import load_dotenv
-from simple_crra_rebalancer.crra import get_best_weights
+from utility_mix import get_selected_mix_weights
 
 from config import GAMMA, REBALANCE_THRESHOLD, TICKERS
 from toss_client import TossClient
@@ -17,31 +18,93 @@ from weight_store import WeeklyWeightStore, current_week_key
 BUY_CASH_BUFFER = 0.03
 
 
-def build_target_weights(client: TossClient, week_key: str) -> dict[str, float]:
-    """Estimate this week's CRRA weights from completed daily candles."""
+def build_target_weights(week_key: str) -> dict[str, float]:
+    """Estimate this week's utility-mixture weights from Yahoo daily history."""
     year, week = week_key.split("-W")
     monday = datetime.fromisocalendar(int(year), int(week), 1).date()
-    cutoff = datetime.combine(monday, time.min, tzinfo=ZoneInfo("Asia/Seoul"))
-    cutoff = pd.Timestamp(cutoff).tz_convert("UTC")
-    closes = {symbol: client.daily_closes(symbol, count=200) for symbol in TICKERS}
-    prices = pd.DataFrame(closes).sort_index().loc[lambda frame: frame.index < cutoff].dropna()
-    if len(prices) < 30:
-        raise RuntimeError(f"Only {len(prices)} aligned daily observations available")
-    returns = prices.pct_change().dropna()
-    seed = int(year) * 100 + int(week)
-    weights = get_best_weights(
-        returns, gamma=GAMMA, n_simulations=20000, random_seed=seed
+    return_series = []
+    for symbol in TICKERS:
+        prices = yf.download(
+            symbol,
+            period="10y",
+            interval="1d",
+            auto_adjust=True,
+            progress=False,
+        )
+        if prices.empty or "Close" not in prices:
+            raise RuntimeError(f"Yahoo Finance returned no daily prices for {symbol}")
+        close = prices["Close"]
+        if isinstance(close, pd.DataFrame):
+            close = close.iloc[:, 0]
+        if close.index.tz is not None:
+            close.index = close.index.tz_localize(None)
+        returns = close.pct_change().rename(symbol)
+        returns = returns.loc[returns.index.date < monday]
+        return_series.append(returns)
+
+    returns = pd.concat(return_series, axis=1).sort_index()
+    boxx_observed = returns["BOXX"].dropna()
+    if boxx_observed.empty:
+        raise RuntimeError(
+            "Yahoo Finance returned no BOXX returns before the target week"
+        )
+    boxx_growth = float(np.expm1(np.log1p(boxx_observed).mean()))
+    before_listing = returns.index < boxx_observed.index[0]
+    returns.loc[before_listing, "BOXX"] = boxx_growth
+    returns = returns.dropna()
+    if len(returns) < 147:
+        raise RuntimeError(
+            "At least 147 aligned daily returns are required for the 126-day "
+            "history and 20-day utility blocks; received "
+            f"{len(returns)}"
+        )
+    weights, selected_alpha = get_selected_mix_weights(
+        returns,
+        gamma=GAMMA,
+        n_simulations=250,
+        n_mixtures=100,
+        mixture_seed=9090,
+    )
+    print(
+        f"Selected utility mix: CRRA={selected_alpha:.3f}, "
+        f"log={1 - selected_alpha:.3f}"
     )
     return {symbol: float(weights[symbol]) for symbol in TICKERS}
 
 
+def get_market_prices(symbols: tuple[str, ...]) -> dict[str, float]:
+    """Fetch the latest available Yahoo one-minute close for each symbol."""
+    prices = {}
+    for symbol in symbols:
+        history = yf.download(
+            symbol,
+            period="1d",
+            interval="1m",
+            auto_adjust=True,
+            progress=False,
+        )
+        if history.empty or "Close" not in history:
+            raise RuntimeError(f"Yahoo Finance returned no recent prices for {symbol}")
+        close = history["Close"]
+        if isinstance(close, pd.DataFrame):
+            close = close.iloc[:, 0]
+        close = close.dropna()
+        if close.empty:
+            raise RuntimeError(f"Yahoo Finance returned no recent prices for {symbol}")
+        price = float(close.iloc[-1])
+        if not math.isfinite(price) or price <= 0:
+            raise RuntimeError(f"Yahoo Finance returned an invalid price for {symbol}")
+        prices[symbol] = price
+    return prices
+
+
 def get_weekly_target_weights(
-    client: TossClient, store: WeeklyWeightStore, week_key: str
+    store: WeeklyWeightStore, week_key: str
 ) -> tuple[dict[str, float], bool]:
     saved = store.load()
     if saved and saved[0] == week_key:
         return saved[1], False
-    weights = build_target_weights(client, week_key)
+    weights = build_target_weights(week_key)
     store.save(week_key, weights)
     return weights, True
 
@@ -63,12 +126,14 @@ def make_plan(
             + ", ".join(sorted(unknown))
         )
 
-    prices = client.prices(TICKERS)
+    prices = get_market_prices(TICKERS)
     buying_power = client.buying_power("USD")
-    values = {
-        symbol: float(by_symbol.get(symbol, {}).get("market_value", 0.0))
-        for symbol in TICKERS
-    }
+    values = {}
+    for symbol in TICKERS:
+        quantity = float(by_symbol.get(symbol, {}).get("quantity", 0.0))
+        if not math.isfinite(quantity) or quantity < 0:
+            raise RuntimeError(f"Invalid holding quantity for {symbol}: {quantity}")
+        values[symbol] = quantity * prices[symbol]
     equity = sum(values.values()) + buying_power
     if not math.isfinite(equity) or equity <= 0:
         raise RuntimeError(f"Invalid USD portfolio equity: {equity}")
@@ -110,7 +175,7 @@ def main() -> None:
 
     client = TossClient()
     week_key = current_week_key()
-    targets, updated = get_weekly_target_weights(client, WeeklyWeightStore(), week_key)
+    targets, updated = get_weekly_target_weights(WeeklyWeightStore(), week_key)
     plan, cash = make_plan(client, targets)
     print(
         f"Toss Securities | CRRA gamma={GAMMA:g} | week={week_key} "

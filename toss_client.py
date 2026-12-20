@@ -65,29 +65,6 @@ class TossClient:
             raise RuntimeError("Toss API response did not contain result")
         return result
 
-    def prices(self, symbols: tuple[str, ...]) -> dict[str, float]:
-        result = self._result(self._request("GET", "/api/v1/prices", params={"symbols": ",".join(symbols)}))
-        rows = result if isinstance(result, list) else [result]
-        parsed = {row["symbol"]: float(row["lastPrice"]) for row in rows}
-        missing = set(symbols) - set(parsed)
-        if missing or any(value <= 0 for value in parsed.values()):
-            raise RuntimeError(f"Missing or invalid Toss prices: {sorted(missing)}")
-        return parsed
-
-    def daily_closes(self, symbol: str, count: int = 200):
-        result = self._result(self._request("GET", "/api/v1/candles", params={
-            "symbol": symbol, "interval": "1d", "count": min(count, 200), "adjusted": "true"}))
-        candles = result.get("candles", []) if isinstance(result, dict) else []
-        if not candles:
-            raise RuntimeError(f"No daily candles returned for {symbol}")
-        import pandas as pd
-        series = pd.Series(
-            [float(row["closePrice"]) for row in candles],
-            index=pd.to_datetime([row["timestamp"] for row in candles], utc=True),
-            name=symbol,
-        )
-        return series[~series.index.duplicated(keep="last")].sort_index()
-
     def holdings(self) -> list[dict]:
         result = self._result(self._request("GET", "/api/v1/holdings", account=True))
         rows = result.get("holdings") if isinstance(result, dict) else result
@@ -102,13 +79,7 @@ class TossClient:
             if currency != "USD":
                 raise RuntimeError(f"Non-USD holding {symbol} ({currency}); refusing to rebalance")
             quantity = float(row.get("quantity", row.get("holdingQuantity", 0)))
-            market_value = row.get("marketValue", row.get("evaluationAmount"))
-            if market_value is None:
-                price = row.get("lastPrice", row.get("currentPrice"))
-                if price is None:
-                    raise RuntimeError(f"No valuation available for holding {symbol}")
-                market_value = quantity * float(price)
-            parsed.append({"symbol": symbol, "quantity": quantity, "market_value": float(market_value)})
+            parsed.append({"symbol": symbol, "quantity": quantity})
         return parsed
 
     def buying_power(self, currency: str) -> float:

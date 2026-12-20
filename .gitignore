@@ -12,6 +12,7 @@ wheels/
 
 .env
 .env.git
-trained_models.json
 weekly_weights.json
 weekly_weights.json.tmp
+
+/umix_rebalancer/

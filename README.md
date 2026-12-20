@@ -1,6 +1,6 @@
 # Toss Securities CRRA Rebalancer
 
-The command line rebalancer estimates portfolio weights with the `simple-CRRA-rebalancer` project and trades through the Toss Securities Open API. The portfolio is intentionally fixed to the seven CRRA project tickers: `V`, `KO`, `MMM`, `TMO`, `KMI`, `LIN`, and `BOXX`.
+The command line rebalancer estimates portfolio weights with the 4-week CRRA/log utility mixture from `umix_rebalancer` and uses Yahoo Finance for market data. Toss Securities Open API is used for account state and order submission. The portfolio is intentionally fixed to seven tickers: `V`, `KO`, `MMM`, `TMO`, `KMI`, `LIN`, and `BOXX`.
 
 ## Setup
 
@@ -23,10 +23,11 @@ uv run python main.py
 
 ## Portfolio and execution
 
-- CRRA risk aversion is `gamma=8`; the weight search uses adjusted daily candles, at most 200 observations per ticker, and 20,000 Dirichlet candidates.
-- Target weights are calculated once per ISO week using only candles dated before that week's Monday, then saved and reused for every run that week. If no saved weights exist, the first run calculates and saves them.
-- Weekly targets are stored in a local JSON file. Set `TOSS_WEEKLY_WEIGHTS_FILE` to a persistent EC2 path, such as `/var/lib/stock-rebalancer/weekly_weights.json`, and make sure the service user can write there. The default is `weekly_weights.json` beside the project.
-- The order plan uses USD account holdings plus USD buying power, whole-share quantities, and a 2 percentage-point rebalance band.
+- Weekly targets use the 4-week CRRA/log utility mixture from `umix_rebalancer`'s `main2`: gamma 6, 20-trading-day blocks, 126-day exponential half-life, 50% per-asset cap, 40% single-factor covariance shrinkage, 250 candidates, and 100 mixture candidates. The live run selects the mix using the main2 rule: retain at least 90% of pure-log CAGR when possible, then prefer the smallest maximum drawdown (Sharpe breaks ties, followed by the lower CRRA mix).
+- The weight engine downloads 10 years of adjusted daily prices from Yahoo Finance and uses only dates before the target week's Monday. Yahoo history also supplies synthetic pre-listing BOXX returns using its observed geometric average, as in `main2`.
+- Target weights are calculated once per ISO week and saved for reuse on later runs that week. If no saved weights exist, the first run calculates and saves them.
+- Weekly targets are stored in a local JSON file. The Docker image writes it inside the container at `/var/lib/stock-rebalancer/weekly_weights.json`; the `docker run` command below mounts a named volume there so the file survives container removal and replacement. When running directly on the host, the default is `weekly_weights.json` beside the project, or set `TOSS_WEEKLY_WEIGHTS_FILE` to another writable path.
+- The order plan uses USD account holdings and buying power from Toss, with holding values and whole-share quantities calculated from Yahoo Finance's latest available 1-minute close. A 2 percentage-point rebalance band is applied.
 - The first run is read-only. Order submission requires both `TOSS_DRY_RUN=false` and `TOSS_ENABLE_ORDERS=true`.
 - Live orders are market orders with `clientOrderId` idempotency keys. The API accepting an order does not mean it filled. After any sell orders, the runner stops so holdings can be refreshed before a separate run submits buys.
 - The implementation refuses to proceed when it sees non-USD or out-of-portfolio holdings.
@@ -47,11 +48,10 @@ docker run --rm --env-file /opt/stock-rebalancer/.env \
 
 Keep `.env` on the EC2 host and set the live-order flags only after reviewing the dry-run output. The image does not contain credentials or the weekly state file.
 
-The Toss API exposes at most 200 candles per request. This means the CRRA estimate uses roughly 200 recent trading sessions rather than the longer Yahoo Finance history used by the research project. Toss API access also requires the caller's IP to be registered in Toss WTS.
+Toss API access requires the caller's IP to be registered in Toss WTS. Yahoo Finance must be reachable when calculating weekly targets and preparing each order plan.
 
 ## API references
 
 - [Toss Securities Open API guide](https://developers.tossinvest.com/)
-- [Market data and candle API](https://developers.tossinvest.com/docs/market-data)
 
-Account and order endpoints require `X-Tossinvest-Account`; price and candle endpoints require only the OAuth bearer token.
+Toss account and order endpoints require `X-Tossinvest-Account`. Yahoo Finance supplies historical returns and the latest available price used for order sizing.

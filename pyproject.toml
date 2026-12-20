@@ -8,15 +8,5 @@ dependencies = [
     "dotenv>=0.9.9",
     "numpy>=1.26",
     "pandas>=2.1",
-    "simple-crra-rebalancer",
-]
-
-[tool.uv.sources]
-simple-crra-rebalancer = { path = "simple-CRRA-rebalancer", editable = true }
-
-[dependency-groups]
-training = [
-    "numpy>=1.26",
-    "scipy>=1.11",
     "yfinance>=1.8.0",
 ]

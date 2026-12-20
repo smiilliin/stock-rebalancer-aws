@@ -10,11 +10,9 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 COPY pyproject.toml uv.lock README.md ./
-COPY simple-CRRA-rebalancer/pyproject.toml simple-CRRA-rebalancer/README.md ./simple-CRRA-rebalancer/
-COPY simple-CRRA-rebalancer/src/ ./simple-CRRA-rebalancer/src/
 RUN uv sync --locked --no-dev --no-install-project
 
-COPY main.py config.py toss_client.py weight_store.py ./
+COPY main.py config.py toss_client.py weight_store.py utility_mix.py ./
 
 RUN groupadd --system app && useradd --system --gid app --home-dir /app app \
     && mkdir -p /var/lib/stock-rebalancer \
