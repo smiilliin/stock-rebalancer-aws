@@ -1,4 +1,5 @@
 import unittest
+from decimal import Decimal
 from unittest.mock import patch
 
 import pandas as pd
@@ -55,6 +56,31 @@ class TestMarketPrices(unittest.TestCase):
         self.assertEqual(plan[0]["current_weight"], 1.0)
         self.assertEqual(plan[0]["price"], 10.0)
         self.assertEqual(plan[0]["action"], "SELL")
+        self.assertEqual(plan[0]["quantity"], Decimal("1.714285"))
+
+    @patch("main.get_market_prices", return_value={symbol: 10.0 for symbol in (
+        "V", "KO", "MMM", "TMO", "KMI", "LIN", "BOXX"
+    )})
+    def test_plan_uses_usd_amount_for_fractional_buys(self, _get_market_prices):
+        class Client:
+            def open_orders(self):
+                return []
+
+            def holdings(self):
+                return []
+
+            def buying_power(self, currency):
+                return 20
+
+        targets = {symbol: 1 / 7 for symbol in (
+            "V", "KO", "MMM", "TMO", "KMI", "LIN", "BOXX"
+        )}
+
+        plan, _ = make_plan(Client(), targets)
+
+        self.assertEqual(plan[0]["action"], "BUY")
+        self.assertEqual(plan[0]["quantity"], Decimal("0.285714"))
+        self.assertEqual(plan[0]["order_amount"], Decimal("2.85"))
 
 
 if __name__ == "__main__":
