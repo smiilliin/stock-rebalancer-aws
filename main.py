@@ -4,6 +4,7 @@ import math
 import os
 import uuid
 from datetime import datetime
+from decimal import Decimal, ROUND_DOWN
 
 import numpy as np
 import pandas as pd
@@ -16,6 +17,8 @@ from toss_client import TossClient
 from weight_store import WeeklyWeightStore, current_week_key
 
 BUY_CASH_BUFFER = 0.03
+SHARE_QUANTUM = Decimal("0.000001")
+USD_QUANTUM = Decimal("0.01")
 
 
 def build_target_weights(week_key: str) -> dict[str, float]:
@@ -145,16 +148,25 @@ def make_plan(
         target_value = equity * target_weights[symbol]
         delta = target_value - current_value
         current_weight = current_value / equity
-        action, quantity = "HOLD", 0
+        action, quantity, order_amount = "HOLD", Decimal("0"), None
         if abs(current_weight - target_weights[symbol]) >= REBALANCE_THRESHOLD:
-            quantity = math.floor(abs(delta) / price)
-            if quantity:
-                action = "BUY" if delta > 0 else "SELL"
+            quantity = Decimal(str(abs(delta) / price)).quantize(
+                SHARE_QUANTUM, rounding=ROUND_DOWN
+            )
+            if delta > 0:
+                order_amount = Decimal(str(delta)).quantize(
+                    USD_QUANTUM, rounding=ROUND_DOWN
+                )
+                if order_amount > 0:
+                    action = "BUY"
+            elif quantity > 0:
+                action = "SELL"
         plan.append(
             {
                 "symbol": symbol,
                 "action": action,
                 "quantity": quantity,
+                "order_amount": order_amount,
                 "price": price,
                 "current_weight": current_weight,
                 "target_weight": target_weights[symbol],
@@ -182,8 +194,13 @@ def main() -> None:
         f"| targets={'updated' if updated else 'reused'} | buying power=${cash:,.2f}"
     )
     for row in plan:
+        order_size = (
+            f"${row['order_amount']:.2f} (~{row['quantity']:.6f} shares)"
+            if row["action"] == "BUY"
+            else f"{row['quantity']} shares"
+        )
         print(
-            f"{row['symbol']:5} {row['action']:4} qty={row['quantity']:4} "
+            f"{row['symbol']:5} {row['action']:4} {order_size} "
             f"{row['current_weight']:6.2%} -> {row['target_weight']:6.2%} "
             f"delta=${row['delta']:,.2f}"
         )
@@ -198,7 +215,10 @@ def main() -> None:
         print(
             "SELL submitted:",
             client.create_market_order(
-                row["symbol"], "SELL", row["quantity"], str(uuid.uuid4())
+                row["symbol"],
+                "SELL",
+                str(uuid.uuid4()),
+                quantity=row["quantity"],
             ),
         )
     if sells:
@@ -206,13 +226,22 @@ def main() -> None:
             "Sell orders submitted. Refresh holdings and rerun after fills before buying."
         )
         return
-    remaining_cash = cash * (1 - BUY_CASH_BUFFER)
+    remaining_cash = Decimal(str(cash * (1 - BUY_CASH_BUFFER))).quantize(
+        USD_QUANTUM, rounding=ROUND_DOWN
+    )
     for row in buys:
-        quantity = min(row["quantity"], math.floor(remaining_cash / row["price"]))
-        if quantity <= 0:
+        order_amount = min(row["order_amount"], remaining_cash).quantize(
+            USD_QUANTUM, rounding=ROUND_DOWN
+        )
+        if order_amount <= 0:
             continue
-        client.create_market_order(row["symbol"], "BUY", quantity, str(uuid.uuid4()))
-        remaining_cash -= quantity * row["price"]
+        client.create_market_order(
+            row["symbol"],
+            "BUY",
+            str(uuid.uuid4()),
+            order_amount=order_amount,
+        )
+        remaining_cash -= order_amount
 
 
 if __name__ == "__main__":

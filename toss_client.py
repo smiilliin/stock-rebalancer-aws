@@ -2,6 +2,7 @@
 
 import json
 import os
+from decimal import Decimal, InvalidOperation
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -101,12 +102,56 @@ class TossClient:
             raise RuntimeError("Unexpected open-orders response")
         return rows
 
-    def create_market_order(self, symbol: str, side: str, quantity: int, client_order_id: str) -> dict:
-        if side not in {"BUY", "SELL"} or quantity <= 0:
-            raise ValueError("Market order requires BUY/SELL and positive whole-share quantity")
-        payload = self._result(self._request("POST", "/api/v1/orders", account=True, body={
-            "symbol": symbol, "side": side, "orderType": "MARKET", "quantity": str(quantity),
-            "timeInForce": "DAY", "clientOrderId": client_order_id,
-        }))
+    def create_market_order(
+        self,
+        symbol: str,
+        side: str,
+        client_order_id: str,
+        *,
+        quantity: Decimal | int | float | None = None,
+        order_amount: Decimal | int | float | None = None,
+    ) -> dict:
+        if side not in {"BUY", "SELL"}:
+            raise ValueError("Market order side must be BUY or SELL")
+        if (quantity is None) == (order_amount is None):
+            raise ValueError("Market order requires exactly one of quantity or order_amount")
+        if order_amount is not None and side != "BUY":
+            raise ValueError("Amount-based fractional market orders are BUY-only")
+
+        value = quantity if quantity is not None else order_amount
+        try:
+            decimal_value = Decimal(str(value))
+        except InvalidOperation as exc:
+            raise ValueError("Market order quantity or amount must be a decimal") from exc
+        if not decimal_value.is_finite() or decimal_value <= 0:
+            raise ValueError("Market order quantity or amount must be positive and finite")
+        if (
+            quantity is not None
+            and side == "BUY"
+            and decimal_value != decimal_value.to_integral_value()
+        ):
+            raise ValueError("Fractional BUY orders must use order_amount")
+        fractional_places = max(
+            0, -decimal_value.normalize().as_tuple().exponent
+        )
+        if quantity is not None and fractional_places > 6:
+            raise ValueError("Fractional share quantity supports at most 6 decimal places")
+
+        decimal_string = format(decimal_value, "f")
+        if "." in decimal_string:
+            decimal_string = decimal_string.rstrip("0").rstrip(".")
+        order = {
+            "symbol": symbol,
+            "side": side,
+            "orderType": "MARKET",
+            "clientOrderId": client_order_id,
+        }
+        if quantity is not None:
+            order["quantity"] = decimal_string
+        else:
+            order["orderAmount"] = decimal_string
+        payload = self._result(
+            self._request("POST", "/api/v1/orders", account=True, body=order)
+        )
         print(f"{side} order accepted (not necessarily filled): {payload}")
         return payload

@@ -27,9 +27,10 @@ uv run python main.py
 - The weight engine downloads 10 years of adjusted daily prices from Yahoo Finance and uses only dates before the target week's Monday. Yahoo history also supplies synthetic pre-listing BOXX returns using its observed geometric average, as in `main2`.
 - Target weights are calculated once per ISO week and saved for reuse on later runs that week. If no saved weights exist, the first run calculates and saves them.
 - Weekly targets are stored in a local JSON file. The Docker image writes it inside the container at `/var/lib/stock-rebalancer/weekly_weights.json`; the `docker run` command below mounts a named volume there so the file survives container removal and replacement. When running directly on the host, the default is `weekly_weights.json` beside the project, or set `TOSS_WEEKLY_WEIGHTS_FILE` to another writable path.
-- The order plan uses USD account holdings and buying power from Toss, with holding values and whole-share quantities calculated from Yahoo Finance's latest available 1-minute close. A 2 percentage-point rebalance band is applied.
+- The order plan uses USD account holdings and buying power from Toss, with holding values and fractional share estimates calculated from Yahoo Finance's latest available 1-minute close. A 2 percentage-point rebalance band is applied.
 - The first run is read-only. Order submission requires both `TOSS_DRY_RUN=false` and `TOSS_ENABLE_ORDERS=true`.
-- Live orders are market orders with `clientOrderId` idempotency keys. The API accepting an order does not mean it filled. After any sell orders, the runner stops so holdings can be refreshed before a separate run submits buys.
+- US fractional buys are submitted as USD `orderAmount` market orders; fractional sells use decimal `quantity` (up to 6 decimal places). Per the Toss Open API, fractional orders are accepted only from regular-session open until one hour before close. The API accepting an order does not mean it filled. After any sell orders, the runner stops so holdings can be refreshed before a separate run submits buys.
+- Live orders are market orders with `clientOrderId` idempotency keys.
 - The implementation refuses to proceed when it sees non-USD or out-of-portfolio holdings.
 
 ## Docker Hub and EC2
