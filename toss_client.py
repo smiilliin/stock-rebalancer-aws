@@ -18,6 +18,8 @@ import json
 import os
 import time
 import uuid
+import gzip
+import zlib
 
 from decimal import Decimal, InvalidOperation
 from urllib.error import HTTPError, URLError
@@ -52,33 +54,52 @@ class TossClient:
     def _decode(self, request: Request) -> dict:
 
         try:
-
             with urlopen(request, timeout=30) as response:
-
-                raw = response.read()
-                payload = json.loads(raw)
+                payload = json.loads(response.read())
 
         except HTTPError as exc:
 
-            raw = exc.read().decode("utf-8", "replace")
+            raw = exc.read()
+
+            encoding = exc.headers.get("Content-Encoding", "").lower()
 
             try:
-                detail = json.loads(raw)
-            except json.JSONDecodeError:
-                detail = raw
+                if encoding == "gzip":
+                    raw = gzip.decompress(raw)
 
-            raise TossAPIError(f"HTTP {exc.code}: {detail}") from exc
+                elif encoding == "deflate":
+                    raw = zlib.decompress(raw)
+
+            except Exception:
+                pass
+
+            print("\n========== TOSS API ERROR ==========")
+            print("HTTP Status:", exc.code)
+            print("Content-Type:", exc.headers.get("Content-Type"))
+            print("Content-Encoding:", encoding)
+            print("Request ID:", exc.headers.get("X-Request-Id"))
+            print("Raw Hex:", raw[:200].hex())
+
+            try:
+                detail = json.loads(raw.decode("utf-8-sig"))
+
+                print(json.dumps(detail, indent=2, ensure_ascii=False))
+
+            except Exception:
+                print("Raw Body:", raw.decode("utf-8", "replace"))
+
+            print("====================================\n")
+
+            raise RuntimeError(f"Toss API request failed: HTTP {exc.code}") from exc
 
         except URLError as exc:
-
-            raise TossAPIError(f"Network error: {exc}") from exc
+            raise RuntimeError(f"Network error: {exc}") from exc
 
         if not isinstance(payload, dict):
-            raise TossAPIError("Unexpected API response type.")
+            raise RuntimeError("Unexpected API response")
 
         if "error" in payload:
-
-            raise TossAPIError(f"Toss API error: {payload['error']}")
+            raise RuntimeError(f"Toss API error: {payload['error']}")
 
         return payload
 
