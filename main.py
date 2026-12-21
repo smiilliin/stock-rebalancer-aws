@@ -17,15 +17,9 @@ from config import GAMMA, REBALANCE_THRESHOLD, TICKERS
 from toss_client import TossClient
 from weight_store import WeeklyWeightStore, current_week_key
 
-<<<<<<< HEAD
 BUY_CASH_BUFFER = Decimal("0.01")
 QUANTITY_PRECISION = Decimal("0.000001")
 MONEY_PRECISION = Decimal("0.01")
-=======
-BUY_CASH_BUFFER = 0.03
-SHARE_QUANTUM = Decimal("0.000001")
-USD_QUANTUM = Decimal("0.01")
->>>>>>> bf3f67f1f89aca556a0fd83420381ba2a965b33c
 
 
 # ============================================================
@@ -316,7 +310,6 @@ def make_plan(
         target_value = equity * D(target_weights[symbol])
 
         delta = target_value - current_value
-<<<<<<< HEAD
 
         current_weight = float(current_value / equity)
 
@@ -362,31 +355,11 @@ def make_plan(
                 if order_quantity <= 0:
                     action = "HOLD"
 
-=======
-        current_weight = current_value / equity
-        action, quantity, order_amount = "HOLD", Decimal("0"), None
-        if abs(current_weight - target_weights[symbol]) >= REBALANCE_THRESHOLD:
-            quantity = Decimal(str(abs(delta) / price)).quantize(
-                SHARE_QUANTUM, rounding=ROUND_DOWN
-            )
-            if delta > 0:
-                order_amount = Decimal(str(delta)).quantize(
-                    USD_QUANTUM, rounding=ROUND_DOWN
-                )
-                if order_amount > 0:
-                    action = "BUY"
-            elif quantity > 0:
-                action = "SELL"
->>>>>>> bf3f67f1f89aca556a0fd83420381ba2a965b33c
         plan.append(
             {
                 "symbol": symbol,
                 "action": action,
-<<<<<<< HEAD
                 "quantity": order_quantity,
-=======
-                "quantity": quantity,
->>>>>>> bf3f67f1f89aca556a0fd83420381ba2a965b33c
                 "order_amount": order_amount,
                 "price": price,
                 "current_weight": current_weight,
@@ -412,7 +385,6 @@ def print_plan(
     print("=" * 85)
 
     for row in plan:
-<<<<<<< HEAD
 
         if row["action"] == "BUY":
 
@@ -432,16 +404,6 @@ def print_plan(
             f"{order_info:18} "
             f"{row['current_weight']:7.2%} -> "
             f"{row['target_weight']:7.2%} "
-=======
-        order_size = (
-            f"${row['order_amount']:.2f} (~{row['quantity']:.6f} shares)"
-            if row["action"] == "BUY"
-            else f"{row['quantity']} shares"
-        )
-        print(
-            f"{row['symbol']:5} {row['action']:4} {order_size} "
-            f"{row['current_weight']:6.2%} -> {row['target_weight']:6.2%} "
->>>>>>> bf3f67f1f89aca556a0fd83420381ba2a965b33c
             f"delta=${row['delta']:,.2f}"
         )
 
@@ -470,7 +432,6 @@ def execute_sells(
     print("\nSubmitting SELL orders...")
 
     for row in sells:
-<<<<<<< HEAD
 
         quantity = row["quantity"]
 
@@ -627,38 +588,6 @@ def main() -> None:
         "\nRebalance execution completed. "
         "Order acceptance does not guarantee execution."
     )
-=======
-        print(
-            "SELL submitted:",
-            client.create_market_order(
-                row["symbol"],
-                "SELL",
-                str(uuid.uuid4()),
-                quantity=row["quantity"],
-            ),
-        )
-    if sells:
-        print(
-            "Sell orders submitted. Refresh holdings and rerun after fills before buying."
-        )
-        return
-    remaining_cash = Decimal(str(cash * (1 - BUY_CASH_BUFFER))).quantize(
-        USD_QUANTUM, rounding=ROUND_DOWN
-    )
-    for row in buys:
-        order_amount = min(row["order_amount"], remaining_cash).quantize(
-            USD_QUANTUM, rounding=ROUND_DOWN
-        )
-        if order_amount <= 0:
-            continue
-        client.create_market_order(
-            row["symbol"],
-            "BUY",
-            str(uuid.uuid4()),
-            order_amount=order_amount,
-        )
-        remaining_cash -= order_amount
->>>>>>> bf3f67f1f89aca556a0fd83420381ba2a965b33c
 
 
 if __name__ == "__main__":
