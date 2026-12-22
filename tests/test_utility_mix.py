@@ -3,10 +3,28 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from utility_mix import get_selected_mix_weights
+from utility_mix import get_m7_target_weights, get_selected_mix_weights
 
 
 class TestUtilityMixWeights(unittest.TestCase):
+    def test_m7_target_uses_rolling_alpha_grid(self):
+        rng = np.random.default_rng(20261223)
+        returns = pd.DataFrame(
+            rng.normal(0.0002, 0.008, (320, 7)),
+            index=pd.bdate_range("2025-01-01", periods=320),
+            columns=["V", "KO", "MMM", "TMO", "KMI", "LIN", "BOXX"],
+        )
+
+        weights, selected_alpha = get_m7_target_weights(
+            returns,
+            alpha_grid=np.array([0.0, 0.5, 1.0]),
+        )
+
+        self.assertIn(selected_alpha, {0.0, 0.5, 1.0})
+        self.assertAlmostEqual(float(weights.sum()), 1.0, places=12)
+        self.assertLessEqual(float(weights.max()), 0.5)
+        self.assertTrue(np.isfinite(weights.to_numpy()).all())
+
     def test_matches_umix_main2_reference_weights(self):
         rng = np.random.default_rng(20261220)
         n_days = 252

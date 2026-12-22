@@ -56,7 +56,9 @@ class TestMarketPrices(unittest.TestCase):
         self.assertEqual(plan[0]["current_weight"], 1.0)
         self.assertEqual(plan[0]["price"], 10.0)
         self.assertEqual(plan[0]["action"], "SELL")
-        self.assertEqual(plan[0]["quantity"], Decimal("1.714285"))
+        # M7 moves 10% of the invested mix toward the selected allocation.
+        self.assertEqual(plan[0]["quantity"], Decimal("0.171428"))
+        self.assertAlmostEqual(plan[0]["target_weight"], 0.9142857142857143)
 
     @patch("main.get_market_prices", return_value={symbol: 10.0 for symbol in (
         "V", "KO", "MMM", "TMO", "KMI", "LIN", "BOXX"
@@ -79,7 +81,8 @@ class TestMarketPrices(unittest.TestCase):
         plan, _ = make_plan(Client(), targets)
 
         self.assertEqual(plan[0]["action"], "BUY")
-        self.assertEqual(plan[0]["quantity"], Decimal("0.285714"))
+        # An all-cash account bootstraps directly to the selected allocation.
+        self.assertEqual(plan[0]["quantity"], Decimal("0"))
         self.assertEqual(plan[0]["order_amount"], Decimal("2.85"))
 
 

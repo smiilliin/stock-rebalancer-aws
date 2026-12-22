@@ -1,4 +1,4 @@
-"""Walk-forward CRRA/log utility mixture used for live target weights."""
+"""Walk-forward CRRA/log utility mixtures used for live target weights."""
 
 from __future__ import annotations
 
@@ -149,6 +149,178 @@ def _summarize(path: np.ndarray) -> tuple[float, float, float]:
     return cagr, drawdown, sharpe
 
 
+def _select_rolling_alpha(
+    paths: dict[float, list[float]],
+    *,
+    lookback_days: int,
+    log_cagr_retention: float,
+) -> float:
+    """Rank alpha shadow portfolios over the trailing realized window."""
+    metrics = {
+        alpha: _summarize(np.asarray(path[-lookback_days:], dtype=float))
+        for alpha, path in paths.items()
+        if len(path) >= lookback_days
+    }
+    if 0.0 not in metrics:
+        raise ValueError("Insufficient realized shadow returns for rolling alpha")
+
+    log_cagr = metrics[0.0][0]
+    eligible = (
+        [alpha for alpha, values in metrics.items()
+         if values[0] >= log_cagr_retention * log_cagr]
+        if np.isfinite(log_cagr) and log_cagr > 0
+        else []
+    )
+    pool = eligible or list(metrics)
+    return max(
+        pool,
+        key=lambda alpha: (
+            metrics[alpha][1],
+            metrics[alpha][2] if np.isfinite(metrics[alpha][2]) else -np.inf,
+            -alpha,
+        ),
+    )
+
+
+def get_m7_target_weights(
+    returns: pd.DataFrame,
+    *,
+    gamma: float = 6.0,
+    horizon_days: int = 20,
+    n_simulations: int = 250,
+    half_life_days: float = 126.0,
+    max_weight: float = 0.5,
+    min_history_days: int = 126,
+    random_seed: int = 42,
+    alpha_lookback_days: int = 126,
+    alpha_update_interval: int = 20,
+    log_cagr_retention: float = 0.90,
+    initial_alpha: float = 0.30,
+    alpha_grid: np.ndarray | None = None,
+    transaction_cost_bps: float = 10.0,
+) -> tuple[pd.Series, float]:
+    """Recreate M7 rolling-alpha target selection from prior daily returns.
+
+    Shadow portfolios use direct utility-selected weekly targets and account
+    for the same 10 bps rebalance cost as the reference M7 procedure. The
+    returned target is then intended for the live 10% weight-inertia step.
+    """
+    if not isinstance(returns.index, pd.DatetimeIndex):
+        raise TypeError("returns must have a DatetimeIndex")
+    returns = returns.sort_index().dropna()
+    if returns.empty or np.any(1 + returns.to_numpy(dtype=float) <= 0):
+        raise ValueError("returns must be non-empty with returns greater than -100%")
+    if alpha_lookback_days <= 0 or alpha_update_interval <= 0:
+        raise ValueError("Alpha lookback and update interval must be positive")
+
+    alphas = np.asarray(
+        np.round(np.linspace(0.0, 1.0, 21), 2)
+        if alpha_grid is None else alpha_grid,
+        dtype=float,
+    )
+    if not np.any(np.isclose(alphas, 0.0)):
+        raise ValueError("alpha_grid must include pure-log alpha 0.0")
+    alphas = np.unique(alphas)
+    alpha_log = float(alphas[np.argmin(np.abs(alphas))])
+
+    periods = returns.index.to_period("W-SUN")
+    prepared = []
+    for period_index, period in enumerate(periods.unique()):
+        period_start = period.start_time
+        if returns.index.tz is not None:
+            period_start = period_start.tz_localize(returns.index.tz)
+        history = returns.loc[returns.index < period_start]
+        if len(history) < max(min_history_days, horizon_days):
+            continue
+        candidates = _candidate_weights(
+            len(returns.columns),
+            n_simulations=n_simulations,
+            max_weight=max_weight,
+            seed=random_seed + period_index,
+        )
+        valid, scores = _candidate_scores(
+            history,
+            candidates,
+            horizon_days=horizon_days,
+            gamma=gamma,
+            half_life_days=half_life_days,
+        )
+        prepared.append((
+            candidates[valid], scores, returns.loc[periods == period]
+        ))
+
+    if not prepared:
+        raise ValueError(
+            f"At least {min_history_days + horizon_days} daily returns are needed "
+            "to form M7 rolling-alpha shadow portfolios"
+        )
+
+    paths = {float(alpha): [] for alpha in alphas}
+    holdings = {float(alpha): np.zeros(len(returns.columns)) for alpha in alphas}
+    rolling_alpha = float(initial_alpha)
+    last_update_count: int | None = None
+    cost_rate = transaction_cost_bps / 10000.0
+
+    def maybe_update_alpha() -> None:
+        nonlocal rolling_alpha, last_update_count
+        realized_count = len(paths[alpha_log])
+        enough_history = realized_count >= alpha_lookback_days
+        update_due = enough_history and (
+            last_update_count is None
+            or realized_count - last_update_count >= alpha_update_interval
+        )
+        if update_due:
+            rolling_alpha = _select_rolling_alpha(
+                paths,
+                lookback_days=alpha_lookback_days,
+                log_cagr_retention=log_cagr_retention,
+            )
+            last_update_count = realized_count
+
+    for candidates, scores, block in prepared:
+        maybe_update_alpha()
+        asset_growth = (1 + block).cumprod().to_numpy(dtype=float)
+        for alpha in alphas:
+            alpha = float(alpha)
+            target = candidates[
+                np.argmax(alpha * scores[0] + (1 - alpha) * scores[1])
+            ]
+            prior = holdings[alpha]
+            turnover = (
+                1.0 if not np.any(prior)
+                else 0.5 * float(np.abs(target - prior).sum())
+            )
+            portfolio_growth = asset_growth @ target
+            daily = np.empty(len(block), dtype=float)
+            daily[0] = portfolio_growth[0] * (1 - turnover * cost_rate) - 1
+            if len(block) > 1:
+                daily[1:] = portfolio_growth[1:] / portfolio_growth[:-1] - 1
+            paths[alpha].extend(daily.tolist())
+            end_values = target * asset_growth[-1]
+            holdings[alpha] = end_values / end_values.sum()
+
+    # The live rebalance occurs after the final available historical block,
+    # so incorporate its now-realized returns before selecting today's alpha.
+    maybe_update_alpha()
+    candidates = _candidate_weights(
+        len(returns.columns),
+        n_simulations=n_simulations,
+        max_weight=max_weight,
+        seed=random_seed + len(periods.unique()),
+    )
+    valid, scores = _candidate_scores(
+        returns,
+        candidates,
+        horizon_days=horizon_days,
+        gamma=gamma,
+        half_life_days=half_life_days,
+    )
+    target = candidates[valid][
+        np.argmax(rolling_alpha * scores[0] + (1 - rolling_alpha) * scores[1])
+    ]
+    return pd.Series(target, index=returns.columns), rolling_alpha
+
+
 def get_selected_mix_weights(
     returns: pd.DataFrame,
     *,
@@ -162,7 +334,7 @@ def get_selected_mix_weights(
     random_seed: int = 42,
     mixture_seed: int = 9090,
 ) -> tuple[pd.Series, float]:
-    """Select the main2-style mixture by walk-forward CAGR and drawdown."""
+    """Select a utility mixture by walk-forward CAGR and drawdown."""
     if not isinstance(returns.index, pd.DatetimeIndex):
         raise TypeError("returns must have a DatetimeIndex")
     returns = returns.sort_index().dropna()

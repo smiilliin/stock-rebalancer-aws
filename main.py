@@ -18,8 +18,8 @@ import pandas as pd
 import yfinance as yf
 from dotenv import load_dotenv
 
-from utility_mix import get_selected_mix_weights
-from config import GAMMA, REBALANCE_THRESHOLD, TICKERS
+from utility_mix import get_m7_target_weights
+from config import GAMMA, REBALANCE_THRESHOLD, TARGET_ADJUSTMENT_RATE, TICKERS
 from toss_client import TossClient
 from weight_store import WeeklyWeightStore, current_week_key
 
@@ -57,6 +57,32 @@ def validate_target_weights(weights: dict[str, float]) -> None:
     total = sum(float(weights[symbol]) for symbol in TICKERS)
     if not math.isclose(total, 1.0, rel_tol=0, abs_tol=1e-6):
         raise RuntimeError(f"Target weights must sum to 1.0. Got {total:.12f}")
+
+
+def apply_target_inertia(
+    selected_weights: dict[str, float],
+    current_weights: dict[str, float],
+    adjustment_rate: float = TARGET_ADJUSTMENT_RATE,
+) -> dict[str, float]:
+    """Move a fixed fraction of current portfolio weights toward the selection."""
+    validate_target_weights(selected_weights)
+    if set(current_weights) != set(TICKERS):
+        raise ValueError("Current weights must match the configured ticker universe")
+    if not 0 < adjustment_rate <= 1:
+        raise ValueError("adjustment_rate must be in (0, 1]")
+    if any(not math.isfinite(float(value)) or float(value) < 0 for value in current_weights.values()):
+        raise ValueError("Current weights must be finite and non-negative")
+    current_total = sum(float(current_weights[symbol]) for symbol in TICKERS)
+    if not math.isclose(current_total, 1.0, rel_tol=0, abs_tol=1e-6):
+        raise ValueError(f"Current weights must sum to 1.0. Got {current_total:.12f}")
+
+    weights = {
+        symbol: (1 - adjustment_rate) * float(current_weights[symbol])
+        + adjustment_rate * float(selected_weights[symbol])
+        for symbol in TICKERS
+    }
+    validate_target_weights(weights)
+    return weights
 
 
 # ============================================================
@@ -119,16 +145,22 @@ def build_target_weights(week_key: str) -> dict[str, float]:
             f"{len(returns)}"
         )
 
-    weights, selected_alpha = get_selected_mix_weights(
+    weights, selected_alpha = get_m7_target_weights(
         returns,
         gamma=GAMMA,
+        horizon_days=20,
         n_simulations=250,
-        n_mixtures=100,
-        mixture_seed=9090,
+        half_life_days=126,
+        max_weight=0.5,
+        alpha_lookback_days=126,
+        alpha_update_interval=20,
+        log_cagr_retention=0.90,
+        initial_alpha=0.30,
+        transaction_cost_bps=10,
     )
 
     print(
-        f"Selected utility mix: CRRA={selected_alpha:.3f}, "
+        f"M7 rolling utility mix: CRRA={selected_alpha:.3f}, "
         f"log={1 - selected_alpha:.3f}"
     )
 
@@ -223,7 +255,7 @@ def make_plan(
             + ", ".join(sorted(unknown))
         )
 
-    prices = get_market_prices(TICKERS)
+    prices = {symbol: D(price) for symbol, price in get_market_prices(TICKERS).items()}
     buying_power = D(client.buying_power("USD"))
 
     if not buying_power.is_finite() or buying_power < 0:
@@ -245,6 +277,23 @@ def make_plan(
     if not equity.is_finite() or equity <= 0:
         raise RuntimeError(f"Invalid USD portfolio equity: {equity}")
 
+    # Apply inertia to the invested ticker mix only. Cash is funding for
+    # orders, not BOXX holdings; folding it into BOXX would double-count it
+    # when calculating BOXX buy and sell quantities.
+    invested_value = sum(values.values(), Decimal("0"))
+    if invested_value > 0:
+        current_weights = {
+            symbol: float(values[symbol] / invested_value) for symbol in TICKERS
+        }
+    else:
+        # Bootstrap an all-cash account directly to the selected allocation.
+        current_weights = dict(target_weights)
+    adjusted_weights = apply_target_inertia(target_weights, current_weights)
+    print(
+        f"M7 target adjustment: {TARGET_ADJUSTMENT_RATE:.0%} toward selected "
+        "weights within the invested ticker mix."
+    )
+
     plan: list[dict] = []
 
     for symbol in TICKERS:
@@ -252,13 +301,17 @@ def make_plan(
         current_quantity = quantities[symbol]
         current_value = values[symbol]
 
-        target_weight = float(target_weights[symbol])
+        target_weight = float(adjusted_weights[symbol])
         target_weight_decimal = D(target_weight)
         target_value = equity * target_weight_decimal
         delta = target_value - current_value
 
         current_weight = float(current_value / equity)
-        weight_difference = abs(current_weight - target_weight)
+        # Apply the rebalance band to the full selected-target gap. Applying
+        # it to the 10% blended gap would suppress most M7 adjustments.
+        selected_weight_difference = abs(
+            current_weight - float(target_weights[symbol])
+        )
 
         action = "HOLD"
         order_amount = Decimal("0")
@@ -266,7 +319,7 @@ def make_plan(
         remaining_quantity = current_quantity
         remaining_value = current_value
 
-        if weight_difference >= REBALANCE_THRESHOLD:
+        if selected_weight_difference >= REBALANCE_THRESHOLD:
             if delta > 0:
                 action = "BUY"
                 order_amount = delta.quantize(

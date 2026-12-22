@@ -1,6 +1,6 @@
 # Toss Securities CRRA Rebalancer
 
-The command line rebalancer estimates portfolio weights with the 4-week CRRA/log utility mixture from `umix_rebalancer` and uses Yahoo Finance for market data. Toss Securities Open API is used for account state and order submission. The portfolio is intentionally fixed to seven tickers: `V`, `KO`, `MMM`, `TMO`, `KMI`, `LIN`, and `BOXX`.
+The command line rebalancer estimates portfolio weights with a 4-week CRRA/log utility mixture and uses Yahoo Finance for market data. Toss Securities Open API is used for account state and order submission. The portfolio is intentionally fixed to seven tickers: `V`, `KO`, `MMM`, `TMO`, `KMI`, `LIN`, and `BOXX`.
 
 ## Setup
 
@@ -23,8 +23,9 @@ uv run python main.py
 
 ## Portfolio and execution
 
-- Weekly targets use the 4-week CRRA/log utility mixture from `umix_rebalancer`'s `main2`: gamma 6, 20-trading-day blocks, 126-day exponential half-life, 50% per-asset cap, 40% single-factor covariance shrinkage, 250 candidates, and 100 mixture candidates. The live run selects the mix using the main2 rule: retain at least 90% of pure-log CAGR when possible, then prefer the smallest maximum drawdown (Sharpe breaks ties, followed by the lower CRRA mix).
-- The weight engine downloads 10 years of adjusted daily prices from Yahoo Finance and uses only dates before the target week's Monday. Yahoo history also supplies synthetic pre-listing BOXX returns using its observed geometric average, as in `main2`.
+- Weekly selected targets use the M7 rolling-alpha CRRA/log utility structure: gamma 6, 20-trading-day scenario blocks, 126-day exponential half-life and alpha lookback, 50% per-asset cap, 40% single-factor covariance shrinkage, 250 candidates, and alpha values from 0.00 to 1.00 in 0.05 steps. Alpha is updated every 20 realized trading days, retaining at least 90% of pure-log CAGR when possible, then preferring the smallest maximum drawdown (Sharpe breaks ties, followed by the lower CRRA mix). Shadow portfolios include 10 bps rebalance costs.
+- Execution follows M7 fixed inertia: each run moves 10% of the invested ticker mix toward the selected target weights. Cash funds orders and is not counted as BOXX holdings. An all-cash account starts directly at the selected allocation. The blended target is recalculated from current holdings every run; only the selected weekly target is cached.
+- The weight engine downloads 10 years of adjusted daily prices from Yahoo Finance and uses only dates before the target week's Monday. Yahoo history also supplies synthetic pre-listing BOXX returns using its observed geometric average.
 - Target weights are calculated once per ISO week and saved for reuse on later runs that week. If no saved weights exist, the first run calculates and saves them.
 - Weekly targets are stored in a local JSON file. The Docker image writes it inside the container at `/var/lib/stock-rebalancer/weekly_weights.json`; the `docker run` command below mounts a named volume there so the file survives container removal and replacement. When running directly on the host, the default is `weekly_weights.json` beside the project, or set `TOSS_WEEKLY_WEIGHTS_FILE` to another writable path.
 - The order plan uses USD account holdings and buying power from Toss, with holding values and fractional share estimates calculated from Yahoo Finance's latest available 1-minute close. A 2 percentage-point rebalance band is applied.
