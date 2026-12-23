@@ -1,8 +1,8 @@
-# umix_rebalancer — Toss Securities Portfolio Rebalancer
+# Toss Securities Portfolio Rebalancer
 
-A weekly portfolio rebalancer for Toss Securities US stock accounts. It selects target weights with a rolling CRRA/log utility mixture, applies the M7 fixed-inertia rule, and uses Yahoo Finance prices to prepare fractional-share orders.
+A weekly rebalancer for US stock accounts at Toss Securities. It selects a portfolio with a rolling CRRA/log utility mixture, applies the Exp14 M8 risk-target deadband overlay, and prepares fractional-share orders from current account holdings.
 
-The configured portfolio has seven tickers: `V`, `KO`, `MMM`, `TMO`, `KMI`, `LIN`, and `BOXX`. The utility and inertia structure follows M7; this live application uses its configured seven-ticker universe.
+The live universe is `V`, `KO`, `MMM`, `TMO`, `KMI`, `LIN`, and `BOXX`. The M8 risk overlay treats the first six tickers as risky assets and `BOXX` as the cash proxy. The Exp14 research project is not imported or required at runtime; the live implementation is maintained in this repository.
 
 ## Setup
 
@@ -23,27 +23,29 @@ uv sync
 uv run python main.py
 ```
 
-## Target selection
+## Weekly target calculation
 
-- Yahoo Finance supplies up to 10 years of adjusted daily prices. Only returns dated before the target week's Monday are used.
-- Before BOXX's first observed return, the model fills BOXX with its observed geometric average daily return. At least 147 aligned daily observations are required.
-- Each candidate target uses 20-trading-day utility blocks, gamma 6, a 126-day exponential half-life, a 50% per-asset cap, 40% single-factor covariance shrinkage, and 250 simulated candidates.
-- Rolling alpha is selected from 0.00 through 1.00 in 0.05 steps. Shadow portfolios are scored over the latest 126 realized trading days. Alpha starts at 0.30 and begins updating every 20 realized trading days after a full 126-day shadow window is available; because shadow portfolios first need utility history, this takes roughly 250 aligned return observations. Selection retains at least 90% of pure-log CAGR when possible, then prefers the smallest maximum drawdown; Sharpe breaks ties, followed by the lower CRRA alpha. Shadow rebalances include 10 bps transaction costs.
-- When a week's target is first calculated, the rolling-alpha shadow paths are reconstructed from the available historical returns. The selected target is saved once per ISO week and reused on later runs that week.
+1. Yahoo Finance supplies up to 10 years of adjusted daily prices. Only returns dated before the target week's Monday are used.
+2. The rolling CRRA/log utility mixture selects a target. It uses 20-trading-day utility blocks, gamma 6, a 126-day exponential half-life, a 50% per-asset cap, 40% single-factor covariance shrinkage, and 250 simulated candidates. Rolling alpha is selected from 0.00 through 1.00 in 0.05 steps using the trailing 126 realized trading days. Shadow rebalances include 10 bps transaction costs.
+3. The account's invested ticker mix is moved 10% toward the selected target. An all-cash account starts at the selected target.
+4. The M8 overlay then estimates annualized volatility of that blended allocation from up to 126 daily returns with a 21-day exponential half-life. It calculates the largest risky-asset scale `k` that keeps forecast volatility at or below 12%, assigning the residual allocation to `BOXX`.
+5. M8 reduces risk immediately when the 12% cap requires a lower `k`. On recovery, it holds when the increase in `k` is at most 0.040; otherwise it moves halfway toward the cap's `k` (`rho=0.50`).
+6. The raw utility target, final M8 target, and resulting `risk_scale` are saved for the ISO week. Later runs reuse that week's M8 target without advancing the deadband state again. Legacy weekly-weight files without `risk_scale` start the M8 state at `k=1.0`.
+
+At least 147 aligned daily returns are required for utility-target calculation; the volatility estimator itself requires at least 63 observations. BOXX returns before its first observed return are filled with its observed geometric average daily return.
 
 ## Rebalance and orders
 
-- The M7 inertia rate is 10%: each run moves the invested ticker mix 10% toward the selected target. An account with no invested holdings starts at the selected target. Cash is used to fund orders and is not counted as BOXX shares.
-- The order plan values holdings using Yahoo Finance's latest available 1-minute close and includes USD buying power in account equity. The 2 percentage-point rebalance band is checked against the current account weight and the selected weekly target; order sizes use the blended 10% target.
+- The order plan values holdings using Yahoo Finance's latest available 1-minute close and includes USD buying power in account equity. The 2 percentage-point rebalance band is checked against the final M8 target; order sizes use the blended, risk-scaled target. Cash buying power funds orders and is not counted as BOXX shares.
 - Existing open orders block a new plan. Non-USD and out-of-portfolio holdings also block rebalancing.
 - The default is read-only (`TOSS_DRY_RUN=true`). Live submission requires both `TOSS_DRY_RUN=false` and `TOSS_ENABLE_ORDERS=true`.
 - US fractional buys use USD `orderAmount` market orders. Fractional sells use decimal `quantity` to at most 6 decimal places. Toss accepts fractional orders only during its supported regular-session window. An accepted order is not necessarily filled.
 - Sells are submitted first. If any sell is submitted, the runner stops; check fills and rerun to prepare buys using refreshed account state. Live orders include `clientOrderId` idempotency keys.
 - Buy amounts are capped by available buying power with a 1% cash buffer.
 
-## Saved weekly targets
+## Saved weekly state
 
-Targets are stored in `weekly_weights.json` beside the project by default. Set `TOSS_WEEKLY_WEIGHTS_FILE` to use another path. In Docker, the configured path is `/var/lib/stock-rebalancer/weekly_weights.json`; mount that directory on a persistent volume to retain the week's target when replacing the container.
+The weekly target and M8 `risk_scale` are stored in `weekly_weights.json` beside the project by default. Set `TOSS_WEEKLY_WEIGHTS_FILE` to use another path. In Docker, the configured path is `/var/lib/stock-rebalancer/weekly_weights.json`; mount that directory on a persistent volume to retain the target and M8 state when replacing the container.
 
 ## Tests
 

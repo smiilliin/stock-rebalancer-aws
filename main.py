@@ -19,7 +19,11 @@ import yfinance as yf
 from dotenv import load_dotenv
 
 from utility_mix import get_m7_target_weights
-from config import GAMMA, REBALANCE_THRESHOLD, TARGET_ADJUSTMENT_RATE, TICKERS
+from config import (
+    GAMMA, REBALANCE_THRESHOLD, TARGET_ADJUSTMENT_RATE, TICKERS,
+    RISK_TARGET_VOLATILITY, RISK_LOOKBACK_DAYS, RISK_HALF_LIFE_DAYS,
+    RISK_MIN_HISTORY_DAYS, RISK_DEADBAND, RISK_RECOVERY_SPEED,
+)
 from toss_client import TossClient
 from weight_store import WeeklyWeightStore, current_week_key
 
@@ -90,7 +94,61 @@ def apply_target_inertia(
 # ============================================================
 
 
-def build_target_weights(week_key: str) -> dict[str, float]:
+def _risk_covariance(returns: pd.DataFrame) -> np.ndarray:
+    sample = returns.tail(RISK_LOOKBACK_DAYS).dropna().to_numpy(dtype=float)
+    if len(sample) < RISK_MIN_HISTORY_DAYS:
+        raise RuntimeError(
+            f"M8 risk estimation needs {RISK_MIN_HISTORY_DAYS} observations; "
+            f"received {len(sample)}"
+        )
+    ages = np.arange(len(sample) - 1, -1, -1, dtype=float)
+    probabilities = np.exp2(-ages / RISK_HALF_LIFE_DAYS)
+    probabilities /= probabilities.sum()
+    mean = probabilities @ sample
+    centered = sample - mean
+    covariance = (centered * probabilities[:, None]).T @ centered
+    covariance = (covariance + covariance.T) / 2
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    return eigenvectors @ np.diag(np.maximum(eigenvalues, 1e-12)) @ eigenvectors.T
+
+
+def _m8_risk_overlay(
+    base_weights: dict[str, float], returns: pd.DataFrame,
+    prior_scale: float | None,
+) -> tuple[dict[str, float], float, float, str]:
+    """Apply Exp14 M8 risk target deadband to the M2 12% volatility cap."""
+    covariance = _risk_covariance(returns)
+    vector = np.array([base_weights[symbol] for symbol in TICKERS], dtype=float)
+    risky = np.arange(len(TICKERS) - 1)
+    cash = len(TICKERS) - 1
+
+    def scaled(k: float) -> np.ndarray:
+        result = vector.copy()
+        result[risky] *= k
+        result[cash] = 1.0 - result[risky].sum()
+        return result
+
+    def volatility(weights: np.ndarray) -> float:
+        return float(np.sqrt(max(float(weights @ covariance @ weights), 0.0) * 252))
+
+    before = volatility(vector)
+    feasible = [k for k in np.linspace(0, 1, 2001)
+                if volatility(scaled(float(k))) <= RISK_TARGET_VOLATILITY + 1e-12]
+    target_scale = float(feasible[-1]) if feasible else 0.0
+    previous = 1.0 if prior_scale is None else float(prior_scale)
+    if target_scale < previous:
+        scale, mode = target_scale, "de_risk"
+    elif target_scale - previous <= RISK_DEADBAND:
+        scale, mode = previous, "deadband_hold"
+    else:
+        scale = previous + RISK_RECOVERY_SPEED * (target_scale - previous)
+        mode = "recovery_track"
+    weights = scaled(scale)
+    return ({symbol: float(weights[i]) for i, symbol in enumerate(TICKERS)},
+            scale, before, mode)
+
+
+def _load_aligned_returns(week_key: str) -> pd.DataFrame:
     """Estimate this week's utility-mixture weights from Yahoo daily history."""
     year, week = week_key.split("-W")
     monday = datetime.fromisocalendar(int(year), int(week), 1).date()
@@ -145,6 +203,12 @@ def build_target_weights(week_key: str) -> dict[str, float]:
             f"{len(returns)}"
         )
 
+    return returns
+
+
+def build_target_weights(week_key: str) -> dict[str, float]:
+    """Estimate this week's raw utility-mixture allocation."""
+    returns = _load_aligned_returns(week_key)
     weights, selected_alpha = get_m7_target_weights(
         returns,
         gamma=GAMMA,
@@ -175,13 +239,14 @@ def get_weekly_target_weights(
 ) -> tuple[dict[str, float], bool]:
     saved = store.load()
 
-    if saved and saved[0] == week_key:
+    if saved and saved[0] == week_key and store.is_current_model(week_key):
         weights = saved[1]
         validate_target_weights(weights)
         return weights, False
 
     weights = build_target_weights(week_key)
-    store.save(week_key, weights)
+    # Carry the last completed M8 state into the new week's first transition.
+    store.save(week_key, weights, store.load_risk_scale())
     return weights, True
 
 
@@ -237,6 +302,8 @@ def get_market_prices(
 def make_plan(
     client: TossClient,
     target_weights: dict[str, float],
+    store: WeeklyWeightStore | None = None,
+    week_key: str | None = None,
 ) -> tuple[list[dict], Decimal]:
     validate_target_weights(target_weights)
 
@@ -294,6 +361,22 @@ def make_plan(
         "weights within the invested ticker mix."
     )
 
+    if store is not None and week_key is not None:
+        saved_m8_weights = store.load_m8_weights(week_key)
+        if saved_m8_weights is not None:
+            adjusted_weights = saved_m8_weights
+            print("Reusing this week's saved M8 target weights.")
+        else:
+            returns = _load_aligned_returns(week_key)
+            adjusted_weights, risk_scale, forecast_vol, mode = _m8_risk_overlay(
+                adjusted_weights, returns, store.load_risk_scale()
+            )
+            store.save(week_key, target_weights, risk_scale, adjusted_weights)
+            print(
+                f"Exp14 M8 risk-target deadband: forecast={forecast_vol:.2%}, "
+                f"risk_scale={risk_scale:.3f}, mode={mode}"
+            )
+
     plan: list[dict] = []
 
     for symbol in TICKERS:
@@ -307,10 +390,10 @@ def make_plan(
         delta = target_value - current_value
 
         current_weight = float(current_value / equity)
-        # Apply the rebalance band to the full selected-target gap. Applying
-        # it to the 10% blended gap would suppress most M7 adjustments.
+        # Check the band against the final M8 target, while sizing orders from
+        # the eta-blended and risk-scaled target.
         selected_weight_difference = abs(
-            current_weight - float(target_weights[symbol])
+            current_weight - float(adjusted_weights[symbol])
         )
 
         action = "HOLD"
@@ -528,7 +611,7 @@ def main() -> None:
     store = WeeklyWeightStore()
 
     targets, updated = get_weekly_target_weights(store, week_key)
-    plan, cash = make_plan(client, targets)
+    plan, cash = make_plan(client, targets, store, week_key)
 
     print(
         f"\nToss Securities | CRRA gamma={GAMMA:g} "
