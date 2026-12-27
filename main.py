@@ -8,6 +8,15 @@ Preserves the existing weekly utility-mixture workflow while supporting:
 - dry-run protection
 """
 
+import sys
+
+# Dispatch before any dotenv, legacy configuration or broker imports.
+if __name__ == "__main__" and sys.argv[1:]:
+    if sys.argv[1] != "main9":
+        raise SystemExit("Expected main9 or no arguments")
+    from main9_plan import cli
+    raise SystemExit(cli(sys.argv[2:]))
+
 import math
 import os
 from datetime import datetime

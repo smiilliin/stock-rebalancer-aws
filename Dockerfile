@@ -14,6 +14,8 @@ RUN uv sync --locked --no-dev --no-install-project
 
 COPY main.py config.py toss_client.py weight_store.py utility_mix.py ./
 
+COPY main9_plan/ ./main9_plan/
+
 RUN groupadd --system app && useradd --system --gid app --home-dir /app app \
     && mkdir -p /var/lib/stock-rebalancer \
     && chown -R app:app /app /var/lib/stock-rebalancer

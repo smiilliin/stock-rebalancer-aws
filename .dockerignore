@@ -12,3 +12,7 @@ weekly_weights.json
 weekly_weights.json.tmp
 tests
 **/tests
+
+**/main9_state/
+examples/
+tools/
