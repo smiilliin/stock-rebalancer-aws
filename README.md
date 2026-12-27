@@ -71,6 +71,64 @@ docker run --rm --env-file /opt/stock-rebalancer/.env \
 
 Keep `.env` on the EC2 host. The image does not contain credentials or the weekly state file. Toss API access requires the caller's IP to be registered in Toss WTS, and Yahoo Finance must be reachable for target calculations and order planning.
 
+### EC2 Main9 read-only plan example
+
+This example runs only `main9-live-plan`; it does not submit orders. Replace the instance ID, AWS region, and CloudWatch log group with your own values before use. It uses a separate Docker volume for Main9 state and keeps Toss credentials in `/home/ubuntu/.env`.
+
+```bash
+#!/bin/bash
+set -euo pipefail
+
+INSTANCE_ID="i-REPLACE_WITH_INSTANCE_ID"
+AWS_REGION="REPLACE_WITH_AWS_REGION"
+IMAGE="smiilliin/stock-rebalancer-aws:latest"
+VOLUME="stock-rebalancer-main9-state"
+LOG_GROUP="/REPLACE_WITH_CLOUDWATCH_LOG_GROUP"
+
+stop_instance() {
+    EXIT_CODE=$?
+    trap - EXIT
+
+    echo "===== MAIN9 FINISHED ====="
+    echo "Exit code: $EXIT_CODE"
+    date
+
+    aws ec2 stop-instances \
+        --instance-ids "$INSTANCE_ID" \
+        --region "$AWS_REGION" \
+        || echo "WARNING: Failed to stop EC2"
+
+    exit "$EXIT_CODE"
+}
+
+trap stop_instance EXIT
+
+echo "===== MAIN9 START ====="
+date
+
+sudo docker volume create "$VOLUME"
+sudo docker pull "$IMAGE"
+
+timeout --signal=TERM --kill-after=60s 45m \
+    sudo docker run --rm \
+    --log-driver=awslogs \
+    --log-opt awslogs-region="$AWS_REGION" \
+    --log-opt awslogs-group="$LOG_GROUP" \
+    --log-opt awslogs-create-group=false \
+    --log-opt awslogs-stream=main9-plan-$(date +%Y%m%d-%H%M%S) \
+    --env-file /home/ubuntu/.env \
+    -e TOSS_DRY_RUN=true \
+    -e TOSS_ENABLE_ORDERS=false \
+    -v "$VOLUME:/var/lib/stock-rebalancer" \
+    --entrypoint /app/.venv/bin/python \
+    "$IMAGE" \
+    -B /app/main.py main9-live-plan \
+    --read-only \
+    --state-dir /var/lib/stock-rebalancer/main9
+
+echo "Main9 plan completed successfully."
+```
+
 ## API reference
 
 - [Toss Securities Open API guide](https://developers.tossinvest.com/)

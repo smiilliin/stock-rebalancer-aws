@@ -11,9 +11,13 @@ MODEL = Path(__file__).with_name("a.npz")
 SOURCE = "a8b8c043fc2d2e999555e8fd9ae8f3df03b743959d923706814bc3bdafb5b217"
 
 
+class PlanError(ValueError):
+    pass
+
+
 def check(ok, message):
     if not ok:
-        raise ValueError(message)
+        raise PlanError(message)
 
 
 def digest(obj):
