@@ -40,6 +40,11 @@ def validate(s, day):
     check(set(s)=={"date","usd","holdings","quotes","open_orders","settled"}, "unknown snapshot fields")
     check(s["open_orders"] == [] and s["settled"] is True, "pending order or unsettled fills")
     check(s["date"] == day, "stale snapshot")
+    return value_account(s,day)
+
+
+def value_account(s,day):
+    positions = s["holdings"]
     cash = amount(s["usd"])
     assets = {}
     for symbol in ALL:
