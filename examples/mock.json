@@ -1,0 +1,38 @@
+{
+  "date": "2019-02-08",
+  "usd": "200",
+  "settled": true,
+  "open_orders": [],
+  "holdings": {
+    "V": {
+      "quantity": "8",
+      "sellable": "7"
+    }
+  },
+  "quotes": {
+    "V": {
+      "date": "2019-02-08",
+      "price": "100"
+    },
+    "KO": {
+      "date": "2019-02-08",
+      "price": "100"
+    },
+    "LIN": {
+      "date": "2019-02-08",
+      "price": "100"
+    },
+    "KMI": {
+      "date": "2019-02-08",
+      "price": "100"
+    },
+    "TMO": {
+      "date": "2019-02-08",
+      "price": "100"
+    },
+    "BOXX": {
+      "date": "2019-02-08",
+      "price": "100"
+    }
+  }
+}
