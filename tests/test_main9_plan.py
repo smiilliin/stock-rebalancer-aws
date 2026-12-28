@@ -96,6 +96,18 @@ class TestPlan(unittest.TestCase):
         self.sample["usd"]="0.99"
         self.assertFalse(app.plan(app.validate(self.sample,END),[0,1,0,0,0,0]))
 
+    def test_mixed_plan_uses_estimated_proceeds_without_overbudget(self):
+        from decimal import Decimal as D
+        assets = {s:(D("100"), D(0), D(0)) for s in app.ALL}
+        assets["V"] = (D("100"), D(8), D(8))
+        account=(D("200"), assets, D("1000"))
+        orders=app.plan(account,[.2,.4,.4,0,0,0])
+        self.assertEqual([x["side"] for x in orders],["SELL","BUY","BUY"])
+        proceeds=sum(D(x["estimated_net"]) for x in orders if x["side"]=="SELL")
+        buys=sum(D(x["usd"])+D(x["fee"]) for x in orders if x["side"]=="BUY")
+        self.assertLessEqual(buys,D("200")+proceeds-app.RESERVE)
+        self.assertGreater(buys,D("200"))
+
     def test_reference(self):
         model = load_model()
         with np.load(ROOT/"tests/main9_reference.npz",allow_pickle=False) as f:

@@ -15,8 +15,11 @@ if __name__ == "__main__" and sys.argv[1:]:
     if sys.argv[1] == "main9-live-plan":
         from main9_plan.online import cli
         raise SystemExit(cli(sys.argv[2:]))
+    if sys.argv[1] == "main9-submit":
+        from main9_plan.review import cli
+        raise SystemExit(cli(sys.argv[2:]))
     if sys.argv[1] != "main9":
-        raise SystemExit("Expected main9 or no arguments")
+        raise SystemExit("Expected main9, main9-live-plan, main9-submit or no arguments")
     from main9_plan import cli
     raise SystemExit(cli(sys.argv[2:]))
 

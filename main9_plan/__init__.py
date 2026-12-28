@@ -75,12 +75,13 @@ def plan(account, target):
                                   estimated_net=str(size*price*(1-FEE))))
         elif gap>=MINIMUM:
             buys[symbol] = gap
-    if sells:
-        return sells  # never borrow against expected proceeds
     if not buys:
-        return []
-    factor = min(D(1), max(D(0),cash-RESERVE)/((1+FEE)*sum(buys.values())))
-    result = []
+        return sells
+    # Plan both sides together, like the offline self-financing tracking ledger.
+    # Estimated proceeds size the proposal only; submission waits for actual cash.
+    projected_cash = cash + sum((D(order["estimated_net"]) for order in sells), D(0))
+    factor = min(D(1), max(D(0),projected_cash-RESERVE)/((1+FEE)*sum(buys.values())))
+    result = list(sells)
     for symbol, gap in buys.items():
         usd = (gap*factor).quantize(D(".01"), rounding=ROUND_DOWN)
         if usd>=MINIMUM:
