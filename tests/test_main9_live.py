@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 import main9_plan.online as online
-from main9_plan.broker import Reader, balances, positions, snapshot
+from main9_plan.broker import Reader, balances, positions, snapshot, check_open_orders, summarize_open_orders, fresh_quotes
 from main9_plan.market import boundary, extend
 from main9_plan.model import RISK
 
@@ -61,6 +61,38 @@ class TestBrokerReadOnly(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pending"):
             balances(FakeReader(order=[{"status": "OPEN"}]))
 
+    def test_empty_conditional_orders_and_missing_optional_cursor_pass(self):
+        check_open_orders({"conditionalOrders": [], "hasNext": False}, "conditional-orders", "conditionalOrders")
+
+    def test_conditional_order_diagnostics_distinguish_pending_and_incomplete(self):
+        with self.assertRaisesRegex(ValueError, 'pending conditional-orders.*WATCHING'):
+            check_open_orders({"conditionalOrders": [{"status": "WATCHING", "private_id": "never-log"}], "hasNext": False},
+                              "conditional-orders", "conditionalOrders")
+        for value in (True, None, "false"):
+            with self.assertRaisesRegex(ValueError, "incomplete conditional-orders"):
+                check_open_orders({"conditionalOrders": [], "hasNext": value}, "conditional-orders", "conditionalOrders")
+        with self.assertRaisesRegex(ValueError, "incomplete conditional-orders") as exc:
+            check_open_orders({"conditionalOrders": [], "hasNext": False, "nextCursor": "private-cursor"},
+                              "conditional-orders", "conditionalOrders")
+        self.assertNotIn("private-cursor", str(exc.exception))
+        with self.assertRaisesRegex(ValueError, "invalid order response"):
+            check_open_orders({"conditionalOrders": None, "hasNext": False}, "conditional-orders", "conditionalOrders")
+        self.assertEqual(summarize_open_orders({"conditionalOrders":[{"status":"private-string"}],"hasNext":False},
+                                               "conditionalOrders")["states"], {"OTHER": 1})
+
+    def test_ignores_only_complete_inactive_domestic_conditional_orders(self):
+        paused = {"symbol": "0023A0", "market": "KR", "status": "PAUSED"}
+        valid = {"conditionalOrders": [paused], "hasNext": False}
+        check_open_orders(valid, "conditional-orders", "conditionalOrders")
+        for row in ({**paused, "status": "WATCHING"}, {**paused, "market": "US", "symbol": "KO"}, {"status":"PAUSED"}):
+            with self.assertRaisesRegex(ValueError, "pending"):
+                check_open_orders({"conditionalOrders":[row], "hasNext":False},
+                                  "conditional-orders","conditionalOrders")
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            check_open_orders({**valid, "hasNext":True}, "conditional-orders","conditionalOrders")
+        with self.assertRaisesRegex(ValueError, "pending"):
+            check_open_orders({"orders":[paused], "hasNext":False}, "orders","orders")
+
     def test_usd_cash_is_separate_from_boxx_shares(self):
         reader = FakeReader()
         account = snapshot(
@@ -89,6 +121,26 @@ class TestBrokerReadOnly(unittest.TestCase):
             snapshot(FakeReader(quotes=stale), now, "2026-12-24", opening,
                      balances(FakeReader()))
 
+    def test_quote_clock_skew_and_transient_retry(self):
+        now = lambda: datetime(2026,12,24,20,0,tzinfo=timezone.utc)
+        opening = datetime(2026,12,24,14,30,tzinfo=timezone.utc)
+        fields=FakeReader().quotes
+        slightly_future=[{**r,"timestamp":"2026-12-24T20:00:01+00:00"} for r in fields]
+        self.assertEqual(len(fresh_quotes(FakeReader(quotes=slightly_future),now,"2026-12-24",opening)),6)
+        from unittest.mock import Mock
+        reader=Mock()
+        reader.get.side_effect=[[{**r,"timestamp":"2026-12-24T19:00:00+00:00"} for r in fields],fields]
+        self.assertEqual(len(fresh_quotes(reader,now,"2026-12-24",opening)),6)
+        self.assertEqual(reader.get.call_count,2)
+
+    def test_http_error_reports_endpoint_without_private_request(self):
+        from urllib.error import HTTPError
+        from unittest.mock import Mock
+        reader=Reader.__new__(Reader)
+        reader.http=Mock()
+        reader.http.open.side_effect=HTTPError("https://example.invalid",429,"private error",{},None)
+        with self.assertRaisesRegex(ValueError,r"Toss HTTP 429 .*orders/"):
+            reader.fetch("/api/v1/orders/private-id",{})
     def test_reader_only_posts_oauth_and_rejects_unknown_routes(self):
         class Opener:
             def __init__(self):
@@ -167,6 +219,46 @@ class TestMarketCalendarAndRecovery(unittest.TestCase):
 
 
 class TestOnlineState(unittest.TestCase):
+    def test_plan_order_table(self):
+        table=online.format_orders([{"symbol":"KO","side":"SELL","quantity":"0.491638","estimated_net":"46.71"},
+                                    {"symbol":"V","side":"BUY","usd":"121.45","fee":"0.12145"}])
+        self.assertIn("Shares",table)
+        self.assertIn("KO",table)
+        self.assertIn("121.45",table)
+        self.assertIn("46.71",table)
+        self.assertNotIn("{",table)
+
+    def test_weight_report_cash_separate_from_boxx(self):
+        from decimal import Decimal as D
+        rows = online.weight_report((D("25"), {"KO": (D("50"), D("1"), D("1")),
+                                              "BOXX": (D("25"), D("1"), D("1"))}, D("100")),
+                                    [.16,.16,.16,.16,.16,.20])
+        report = {r["symbol"]:r for r in rows}
+        self.assertEqual(report["KO"]["current_pct"],50)
+        self.assertEqual(report["BOXX"]["current_pct"],25)
+        self.assertEqual(report["USD"]["current_pct"],25)
+        self.assertEqual(report["KO"]["gap_pp"],-34)
+        self.assertEqual(sum(r["current_pct"] for r in rows),100)
+        table = online.format_weights(rows)
+        self.assertIn("Current %", table)
+        self.assertIn("Target %", table)
+        self.assertIn("Gap pp", table)
+        self.assertIn("-34.00", table)
+        self.assertIn("USD", table)
+        self.assertIn("Total", table)
+        self.assertEqual(table.splitlines()[-1].split()[1:3], ["100.00", "100.00"])
+
+    def test_next_decision_accounts_for_month_boundary(self):
+        cal = xc.get_calendar("XNYS", start="2026-12-01", end="2027-01-31")
+        self.assertEqual(online.next_policy_session(cal,"2026-12-24",17),"2026-12-30")
+        self.assertEqual(online.next_policy_session(cal,"2026-12-31",21),"2027-01-04")
+
+    def test_plan_cli_does_not_require_read_only_flag(self):
+        with patch.object(online, "Reader") as reader, patch.object(online, "execute", return_value={"dry_run": True}) as execute:
+            self.assertEqual(online.cli(["--state-dir", "fixture"]), 0)
+            self.assertEqual(reader.call_count, 1)
+            self.assertEqual(execute.call_count, 1)
+
     def test_unknown_holdings_abort_before_creating_live_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "main9"
@@ -205,13 +297,13 @@ class TestOnlineState(unittest.TestCase):
                 patch.object(online, "snapshot", return_value=(100, {}, 100)), \
                 patch.object(online, "plan", return_value=[{"side": "BUY"}]) as make_plan:
             first = online.execute(Path(tmp), reader, clock)
-            self.assertTrue(first["decision"])
+            self.assertTrue(first["policy_updated"])
             self.assertEqual(len(first["proposals"]), 1)
 
             today[0] = "2019-01-04"
             recovered = online.execute(Path(tmp), reader, clock)
-            self.assertFalse(recovered["decision"])
-            self.assertEqual(recovered["proposals"], [])
+            self.assertFalse(recovered["policy_updated"])
+            self.assertEqual(recovered["proposals"], [{"side":"BUY"}])
             state_path = Path(tmp) / "live-v1.json"
             saved = online.read(state_path)["payload"]
             self.assertEqual(saved["data"]["sessions"][-2:],
@@ -220,6 +312,6 @@ class TestOnlineState(unittest.TestCase):
 
             duplicate = online.execute(Path(tmp), reader, clock)
             self.assertTrue(duplicate["duplicate"])
-            self.assertEqual(duplicate["proposals"], [])
+            self.assertEqual(duplicate["proposals"], [{"side":"BUY"}])
             self.assertEqual(state_path.read_bytes(), original_state)
-            make_plan.assert_called_once()
+            self.assertEqual(make_plan.call_count, 3)
